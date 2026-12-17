@@ -33,6 +33,15 @@ def test_parse_strict_decimal():
         parse_strict_decimal("inf")
 
 
+@pytest.mark.parametrize(
+    "raw",
+    ["Rs. 2,50,000", "Rs.2,50,000", "Rs 2,50,000", "RS. 2,50,000/-", "₹ 2,50,000", "INR 2,50,000"],
+)
+def test_parse_strict_decimal_rupee_prefixes(raw):
+    # Tally commonly prints "Rs. 2,50,000"; it must parse in full, never fail or shrink to 0.25.
+    assert parse_strict_decimal(raw) == Decimal("250000")
+
+
 def test_vendor_stripping():
     v1 = strip_vendor_identifier(" Acme Corp ", client_salt="test_salt")
     v2 = strip_vendor_identifier("ACME CORP", client_salt="test_salt")

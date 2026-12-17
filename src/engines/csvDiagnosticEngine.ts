@@ -1,5 +1,34 @@
-import * as duckdb from '@duckdb/duckdb-wasm';
-import Papa from 'papaparse';
+/**
+ * Free Diagnostic Sandbox engine (Tier 0), run entirely in the browser.
+ *
+ * This is a thin adapter over the canonical, tested pipeline in
+ * operationalystCanonicalEngines.ts, so the sandbox and the rest of the product
+ * read files the same way:
+ *   - RFC-4180 CSV parsing (quoted "₹1,23,456.78" values survive)
+ *   - Tally Prime / SAP / Busy header aliases (Part_ID, Closing_Stock_Qty, ...)
+ *   - Indian comma, ₹ / INR / Rs. amount parsing
+ *   - client-side SHA-256 vendor stripping (VND_<16-HEX>) before anything else
+ *   - quarantine of blank SKUs, negative stock and invalid costs
+ *   - SP-2210 and the 18 critical CNC/VMC spares always shielded
+ *   - dead stock = strictly more than 180 days idle
+ *
+ * Nothing in this module leaves the browser. Authoritative workbook figures
+ * still come from the Python Decimal engine (OP-11); this is the teaser view.
+ */
+import {
+  CRITICAL_PROTECTED_SPARE_SKUS,
+  normalizeErpStockRegister,
+  parseRfc4180Csv,
+  runEngineP1DeadStockCaroAndAs2,
+  stripVendorColumnsClientSideSha256,
+  type QuarantinedRow,
+  type RawErpRow,
+} from './operationalystCanonicalEngines';
+
+export const DEAD_STOCK_THRESHOLD_DAYS = 180;
+
+/** Hard cap from ERP sanitizer rule R4: anything above this is ghost stock. */
+export const GHOST_STOCK_QTY_LIMIT = 1_000_000;
 
 export interface InventoryRecord {
   sku: string;
@@ -13,10 +42,15 @@ export interface InventoryRecord {
 
 export interface DiagnosticResult {
   total_skus: number;
+  total_book_value_inr: number;
   dead_stock_inr: number;
+  annual_carrying_burn_inr: number;
   shielded_spares_count: number;
   shielded_spares_value: number;
   totalLeakValue: number;
+  quarantined_rows: number;
+  quarantine_reasons: Record<string, number>;
+  stripped_vendor_columns: string[];
   slowMovingItems: Array<{
     sku: string;
     anonymizedVendor: string;
@@ -27,159 +61,208 @@ export interface DiagnosticResult {
   }>;
 }
 
-/**
- * Anonymizes vendor name using client-side SHA-256 digest.
- */
-export async function anonymizeVendorName(vendorName: string): Promise<string> {
-  if (!vendorName || vendorName === 'Unknown') return 'VENDOR_ANON_UNKNOWN';
-  const encoder = new TextEncoder();
-  const data = encoder.encode(vendorName);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  const hashHex = hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
-  return `VENDOR_HASH_${hashHex.substring(0, 10).toUpperCase()}`;
+export interface ParsedInventory {
+  records: InventoryRecord[];
+  quarantined: QuarantinedRow[];
+  ghostStockRows: number;
+  strippedVendorColumns: string[];
 }
 
 /**
- * Parses raw CSV content using PapaParse, handles 6 columns gracefully, and anonymizes vendor names via SHA-256.
+ * Shorthand headers this sandbox has always accepted, mapped onto the raw keys
+ * the canonical normalizer reads. Keys are compared lowercase with every
+ * non-alphanumeric character removed, so "Unit Cost", "unit_cost" and
+ * "UnitCost" all match. Vendor-like columns are renamed to vendor_name so the
+ * SHA-256 stripper removes them.
  */
-export async function parseAndAnonymizeCsv(csvString: string): Promise<InventoryRecord[]> {
-  const parseResult = Papa.parse<any>(csvString, {
-    header: true,
-    skipEmptyLines: true,
+const SHORTHAND_HEADER_TO_RAW_KEY: Record<string, string> = {
+  unitcost: 'unitCost',
+  daysidle: 'ageDays',
+  daysinactive: 'ageDays',
+  idledays: 'ageDays',
+  lastmoveddaysago: 'ageDays',
+  lastmoveddays: 'ageDays',
+  iscriticalspare: 'isCriticalSpare',
+  criticalspare: 'isCriticalSpare',
+  vendor: 'vendor_name',
+  vendorname: 'vendor_name',
+  supplier: 'supplier_name',
+  suppliername: 'supplier_name',
+};
+
+function compactHeader(header: string): string {
+  return header.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function remapShorthandHeaders(rows: Array<Record<string, string>>): {
+  rows: Array<Record<string, string>>;
+  originalHeaderByKey: Map<string, string>;
+} {
+  const originalHeaderByKey = new Map<string, string>();
+  const remapped = rows.map((row) => {
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(row)) {
+      const target = SHORTHAND_HEADER_TO_RAW_KEY[compactHeader(key)];
+      if (target) originalHeaderByKey.set(target, key);
+      out[target ?? key] = value;
+    }
+    return out;
   });
+  return { rows: remapped, originalHeaderByKey };
+}
 
-  const processed: InventoryRecord[] = [];
-  for (const row of parseResult.data) {
-    const rawVendor = row.Vendor || row.vendor || row.VENDOR || 'Unknown';
-    const anonymizedVendor = await anonymizeVendorName(String(rawVendor).trim());
+/** Today's date in India (YYYY-MM-DD), used as the audit date. */
+export function todayIsoIst(now: Date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+}
 
-    const rawCritical =
-      row.IsCriticalSpare ??
-      row.isCriticalSpare ??
-      row.is_critical_spare ??
-      row.IS_CRITICAL_SPARE ??
-      row.CriticalSpare ??
-      '';
-    const critStr = String(rawCritical).trim().toLowerCase();
-    const isCriticalSpare = critStr === 'true' || critStr === 'yes' || critStr === '1' || critStr === 'y';
+function toPaise(inr: number): number {
+  return Math.round(inr * 100);
+}
 
-    const sku = String(row.SKU || row.sku || row.Sku || '').trim();
-    const quantity = parseFloat(row.Qty || row.qty || row.QTY || row.Quantity || row.quantity || '0') || 0;
-    const unitCost = parseFloat(row.UnitCost || row.unitCost || row.UNIT_COST || row.unit_cost || row.Unit_Cost || '0') || 0;
-    const lastMovedDaysAgo = parseInt(
-      row.DaysIdle || row.daysIdle || row.DAYS_IDLE || row.lastMovedDaysAgo || row.last_moved_days || row.DaysInactive || '0',
-      10
-    ) || 0;
+function fromPaise(paise: number): number {
+  return paise / 100;
+}
 
-    processed.push({
-      sku,
-      vendor: anonymizedVendor,
-      quantity,
-      unitCost,
-      lastMovedDaysAgo,
-      isCriticalSpare,
-      category: row.category || row.Category || 'General',
+/**
+ * Parses an ERP stock export, strips vendor PII in-browser and quarantines bad rows.
+ */
+export async function parseInventoryCsv(
+  csvText: string,
+  auditDate: string = todayIsoIst()
+): Promise<ParsedInventory> {
+  const { rows } = parseRfc4180Csv(csvText);
+  const remapped = remapShorthandHeaders(rows);
+  const stripped = await stripVendorColumnsClientSideSha256(remapped.rows);
+  const { validRows, quarantinedRows } = normalizeErpStockRegister(
+    stripped.sanitizedRows as RawErpRow[],
+    auditDate
+  );
+
+  const records: InventoryRecord[] = [];
+  let ghostStockRows = 0;
+  for (const row of validRows) {
+    if (row.stockQty > GHOST_STOCK_QTY_LIMIT) {
+      ghostStockRows += 1;
+      continue;
+    }
+    records.push({
+      sku: row.skuId.toUpperCase(),
+      vendor: row.vendorHash ?? 'VND_UNSPECIFIED',
+      quantity: row.stockQty,
+      unitCost: row.unitCost,
+      lastMovedDaysAgo: row.ageDays,
+      isCriticalSpare: row.isCriticalSpare,
+      category: row.category,
     });
   }
 
-  return processed;
+  return {
+    records,
+    quarantined: quarantinedRows,
+    ghostStockRows,
+    strippedVendorColumns: stripped.strippedColumns.map(
+      (column) => remapped.originalHeaderByKey.get(column) ?? column
+    ),
+  };
+}
+
+/** Backwards-compatible helper: parsed, anonymized records only. */
+export async function parseAndAnonymizeCsv(
+  csvText: string,
+  auditDate: string = todayIsoIst()
+): Promise<InventoryRecord[]> {
+  return (await parseInventoryCsv(csvText, auditDate)).records;
 }
 
 /**
- * DuckDB-Wasm SQL Query Helper to aggregate dead stock (180+ days idle & not critical) and shielded critical spares.
+ * Pure summary of parsed records. Critical spares are shielded whether or not
+ * the uploaded file flags them, and their value never counts as dead stock.
  */
-export async function runDuckDbDiagnostic(records: InventoryRecord[]): Promise<DiagnosticResult> {
-  const JSDELIVR_BUNDLES = duckdb.getJsDelivrBundles();
-  const bundle = await duckdb.selectBundle(JSDELIVR_BUNDLES);
-  const worker = await duckdb.createWorker(bundle.mainWorker!);
-  const logger = new duckdb.ConsoleLogger();
-  const db = new duckdb.AsyncDuckDB(logger, worker);
-  await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+export function summarizeInventory(
+  parsed: Pick<ParsedInventory, 'records'> &
+    Partial<Pick<ParsedInventory, 'quarantined' | 'ghostStockRows' | 'strippedVendorColumns'>>
+): DiagnosticResult {
+  const { records } = parsed;
 
-  const conn = await db.connect();
+  const normalized = records.map((r) => {
+    const isCriticalSpare =
+      r.isCriticalSpare || CRITICAL_PROTECTED_SPARE_SKUS.has(r.sku.toUpperCase());
+    const lineValue = fromPaise(toPaise(r.quantity * r.unitCost));
+    return {
+      skuId: r.sku,
+      itemDescription: r.sku,
+      description: r.sku,
+      category: r.category ?? 'GENERAL',
+      stockQty: r.quantity,
+      unitCost: r.unitCost,
+      nrvFloorPrice: r.unitCost,
+      ageDays: r.lastMovedDaysAgo,
+      lastMovementDate: '',
+      uom: 'Nos',
+      isCriticalSpare,
+      isCriticalCncSpare: isCriticalSpare,
+      leadTimeDays: 0,
+      minSafetyQty: 0,
+      totalBookValue: lineValue,
+      totalValue: lineValue,
+    };
+  });
 
-  await conn.query(`
-    CREATE TABLE inventory (
-      sku VARCHAR,
-      vendor VARCHAR,
-      quantity DOUBLE,
-      unit_cost DOUBLE,
-      last_moved_days INTEGER,
-      holding_value DOUBLE,
-      is_critical BOOLEAN
-    )
-  `);
+  // Ages were resolved once during normalization (DaysIdle column or
+  // Last_Movement_Date vs audit date), so no audit date is passed here.
+  const p1 = runEngineP1DeadStockCaroAndAs2(normalized);
 
-  for (const r of records) {
-    const holdingVal = r.quantity * r.unitCost;
-    const safeSku = r.sku.replace(/'/g, "''");
-    const safeVendor = r.vendor.replace(/'/g, "''");
-    await conn.query(`
-      INSERT INTO inventory VALUES (
-        '${safeSku}',
-        '${safeVendor}',
-        ${r.quantity},
-        ${r.unitCost},
-        ${r.lastMovedDaysAgo},
-        ${holdingVal},
-        ${r.isCriticalSpare ? 'TRUE' : 'FALSE'}
-      )
-    `);
-  }
-
-  const result = await conn.query(`
-    SELECT sku, vendor, quantity, unit_cost, holding_value, last_moved_days, is_critical
-    FROM inventory
-    ORDER BY holding_value DESC
-  `);
-
-  const rows = result.toArray().map((row: any) => row.toJSON());
-
-  let total_skus = records.length;
-  let dead_stock_inr = 0;
-  let shielded_spares_count = 0;
-  let shielded_spares_value = 0;
-
-  const slowMovingItems: Array<{
-    sku: string;
-    anonymizedVendor: string;
-    quantity: number;
-    holdingValue: number;
-    daysInactive: number;
-    isCriticalSpare: boolean;
-  }> = [];
-
-  for (const r of rows) {
-    const holdingVal = r.holding_value || (r.quantity * r.unit_cost) || 0;
-    const isCrit = Boolean(r.is_critical);
-    const daysIdle = r.last_moved_days || 0;
-
-    if (isCrit) {
-      shielded_spares_count += 1;
-      shielded_spares_value += holdingVal;
-    } else if (daysIdle >= 180) {
-      dead_stock_inr += holdingVal;
+  let shieldedPaise = 0;
+  const slowMovingItems: DiagnosticResult['slowMovingItems'] = [];
+  normalized.forEach((row, i) => {
+    if (row.isCriticalSpare) {
+      shieldedPaise += toPaise(row.totalBookValue);
+    } else if (row.ageDays > DEAD_STOCK_THRESHOLD_DAYS) {
       slowMovingItems.push({
-        sku: r.sku,
-        anonymizedVendor: r.vendor,
-        quantity: r.quantity,
-        holdingValue: holdingVal,
-        daysInactive: daysIdle,
+        sku: row.skuId,
+        anonymizedVendor: records[i].vendor,
+        quantity: row.stockQty,
+        holdingValue: row.totalBookValue,
+        daysInactive: row.ageDays,
         isCriticalSpare: false,
       });
     }
+  });
+  slowMovingItems.sort((a, b) => b.holdingValue - a.holdingValue || a.sku.localeCompare(b.sku));
+
+  const quarantineReasons: Record<string, number> = {};
+  for (const q of parsed.quarantined ?? []) {
+    quarantineReasons[q.reasonCode] = (quarantineReasons[q.reasonCode] ?? 0) + 1;
+  }
+  if (parsed.ghostStockRows) {
+    quarantineReasons.GHOST_STOCK = parsed.ghostStockRows;
   }
 
-  await conn.close();
-  await db.terminate();
-
   return {
-    total_skus,
-    dead_stock_inr,
-    shielded_spares_count,
-    shielded_spares_value,
-    totalLeakValue: dead_stock_inr,
+    total_skus: records.length,
+    total_book_value_inr: p1.totalInventoryValue,
+    dead_stock_inr: p1.deadStockValueOver180d,
+    annual_carrying_burn_inr: p1.annualOdCarryingBurn22Pct,
+    shielded_spares_count: p1.criticalCncSparesShieldedCount,
+    shielded_spares_value: fromPaise(shieldedPaise),
+    totalLeakValue: p1.deadStockValueOver180d,
+    quarantined_rows: (parsed.quarantined?.length ?? 0) + (parsed.ghostStockRows ?? 0),
+    quarantine_reasons: quarantineReasons,
+    stripped_vendor_columns: parsed.strippedVendorColumns ?? [],
     slowMovingItems,
   };
+}
+
+/** One call from raw CSV text to the sandbox diagnostic. */
+export async function runCsvDiagnostic(
+  csvText: string,
+  auditDate: string = todayIsoIst()
+): Promise<DiagnosticResult> {
+  return summarizeInventory(await parseInventoryCsv(csvText, auditDate));
 }

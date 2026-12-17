@@ -348,7 +348,8 @@ export function parseIndianNumber(val: string | number | undefined | null): numb
     clean = clean.slice(1, -1).trim();
   }
 
-  clean = clean.replace(/₹|\bINR\b|\bRS\.?\b/gi, '');
+  // "Rs" must be a whole word with an optional dot, so "Rs. 2,50,000" does not leave ".250000" (= 0.25)
+  clean = clean.replace(/₹|\bINR\b|\bRS\b\.?/gi, '');
   clean = clean.replace(/\/-\s*$/, '');
   clean = clean.replace(/\s*(Nos|Kg|Kgs|Mtr|Mtrs|Pcs|Boxes|Units|Ltr|Ltrs)\b\.?/gi, '');
   clean = clean.replace(/\s*(Cr|Dr)\b/gi, '');
