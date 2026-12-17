@@ -6,6 +6,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import { spawnSync } from 'child_process';
 
 const ROOT = process.cwd();
 const failures = [];
@@ -228,6 +229,32 @@ check(
   schemaIssues.length === 0,
   schemaIssues.join('; ')
 );
+
+// The site must actually type-check and build. Static checks alone passed while
+// a duplicated src/App.tsx broke every production build (December 2026).
+// Set SUPERVISION_SKIP_BUILD=1 for a fast static-only run.
+if (process.env.SUPERVISION_SKIP_BUILD === '1') {
+  console.log('SKIP: Type-check and production build (SUPERVISION_SKIP_BUILD=1)');
+} else {
+  const runNpmScript = (script) =>
+    spawnSync('npm', ['run', script, '--silent'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+      maxBuffer: 64 * 1024 * 1024,
+    });
+  const lastLines = (res) =>
+    `${res.stdout ?? ''}${res.stderr ?? ''}${res.error ? String(res.error) : ''}`
+      .trim()
+      .split('\n')
+      .slice(-12)
+      .join('\n');
+
+  const typeCheck = runNpmScript('lint');
+  check('Type-check passes (npm run lint)', typeCheck.status === 0, lastLines(typeCheck));
+  const build = runNpmScript('build');
+  check('Production build passes (npm run build)', build.status === 0, lastLines(build));
+}
 
 for (const p of passes) console.log(p);
 if (failures.length > 0) {

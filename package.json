@@ -9,7 +9,11 @@
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx --test src/tests/domain_logic.test.ts src/tests/csv_diagnostic_engine.test.ts firestore.rules.test.ts",
+    "test:invariants": "npm test",
+    "test:supervision": "node scripts/supervision-gate.mjs",
+    "test:python": "python -m pytest -q tests/"
   },
   "dependencies": {
     "@duckdb/duckdb-wasm": "^1.28.0",
@@ -42,6 +46,7 @@
     "@types/papaparse": "^5.3.14",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.0.4",
+    "tsx": "^4.23.16",
     "typescript": "^5.8.2",
     "vite": "^6.2.1"
   }
