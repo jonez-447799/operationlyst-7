@@ -54,6 +54,11 @@ jobs:
         with:
           node-version: '22'
           cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Decimal engine dependencies (used by the OP-11 bridge test)
+        run: pip install polars pydantic openpyxl
       - name: Clean install from lockfile
         run: npm ci
       - name: Type-check
