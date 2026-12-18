@@ -100,7 +100,7 @@ def execute_deterministic_audit_payload(payload: dict[str, Any]) -> dict[str, An
     }
 
 
-def serve_http(port: int) -> None:
+def build_server(port: int, host: str = "0.0.0.0") -> ThreadingHTTPServer:
     class AuditHandler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, body: dict[str, Any]) -> None:
             raw = json.dumps(body).encode("utf-8")
@@ -125,12 +125,20 @@ def serve_http(port: int) -> None:
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path == "/v1/retention/delcert-sweep":
+                # This engine is stateless: it computes on the request body and stores
+                # no client data, so there is nothing here to purge. Answer honestly
+                # instead of reporting a successful sweep; Day-14 deletion has to run
+                # where client data is actually stored.
                 self._send_json(
-                    200,
+                    501,
                     {
-                        "ok": True,
-                        "retentionDays": int(os.environ.get("DELCERT_RETENTION_DAYS", "14")),
-                        "region": os.environ.get("CLOUD_REGION", "asia-south1"),
+                        "ok": False,
+                        "error": "not_implemented",
+                        "deleted": 0,
+                        "message": (
+                            "This service stores no client data, so it performs no Day-14 purge. "
+                            "Nothing was deleted. Run deletion where client data is stored."
+                        ),
                         "checkedAtUtc": datetime.now(timezone.utc).isoformat(),
                     },
                 )
@@ -154,8 +162,11 @@ def serve_http(port: int) -> None:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-    server = ThreadingHTTPServer(("0.0.0.0", port), AuditHandler)
-    server.serve_forever()
+    return ThreadingHTTPServer((host, port), AuditHandler)
+
+
+def serve_http(port: int) -> None:
+    build_server(port).serve_forever()
 
 
 if __name__ == "__main__":
