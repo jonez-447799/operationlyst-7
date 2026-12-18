@@ -350,8 +350,9 @@ export function parseIndianNumber(val: string | number | undefined | null): numb
 
   // "Rs" / "Rs." is stripped only as a prefix to a number ("Rs. 2,50,000", "Rs.2,50,000")
   // or as a trailing suffix ("2,50,000 Rs"), so a typo like "Rs..50" stays invalid.
+  // The "/-" suffix goes first so a trailing "Rs" in "2,50,000 Rs/-" is still recognised.
+  clean = clean.replace(/\/-\s*$/, '').trim();
   clean = clean.replace(/₹|\bINR\b|\bRS\b\.?(?=\s*[-+(\d])|\bRS\b\.?\s*$/gi, '');
-  clean = clean.replace(/\/-\s*$/, '');
   clean = clean.replace(/\s*(Nos|Kg|Kgs|Mtr|Mtrs|Pcs|Boxes|Units|Ltr|Ltrs)\b\.?/gi, '');
   clean = clean.replace(/\s*(Cr|Dr)\b/gi, '');
   clean = clean.replace(/,/g, '');
@@ -591,7 +592,9 @@ export async function parseAndNormalizeDirtyErpCsv(
   const { headers, rows } = parseRfc4180Csv(csvText);
   const stripRes = await stripVendorColumnsClientSideSha256(rows, clientSalt);
   const normalization = normalizeErpStockRegister(stripRes.sanitizedRows as RawErpRow[], auditDate);
-  const p1 = runEngineP1DeadStockCaroAndAs2(normalization.validRows, auditDate);
+  // Ages were resolved during normalization (explicit ageDays, else movement date vs
+  // auditDate), so passing auditDate again would override an explicit ageDays.
+  const p1 = runEngineP1DeadStockCaroAndAs2(normalization.validRows);
   return {
     headers,
     strippedColumns: stripRes.strippedColumns,
@@ -666,8 +669,13 @@ export function runEngineP1DeadStockCaroAndAs2(
     }
   }
 
-  const annualOdCarryingBurn22Pct = roundPaise(deadStockValueOver180d * 0.22);
-  const caroBankDpExposure75PctHaircut = roundPaise(deadStockValueOver180d * 0.75);
+  // Percentages are taken on integer paise with half-up rounding, so binary
+  // floating point cannot round a half-paise down (5.75 x 22% = 1.27, not 1.26).
+  const deadStockPaise = Math.round(deadStockValueOver180d * 100);
+  const percentOfPaiseHalfUp = (paise: number, pct: number) =>
+    Math.floor((paise * pct + 50) / 100) / 100;
+  const annualOdCarryingBurn22Pct = percentOfPaiseHalfUp(deadStockPaise, 22);
+  const caroBankDpExposure75PctHaircut = percentOfPaiseHalfUp(deadStockPaise, 75);
 
   return {
     totalInventoryValue,

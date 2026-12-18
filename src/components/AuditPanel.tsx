@@ -142,7 +142,7 @@ export const AuditPanel: React.FC = () => {
           <h3 className="text-lg font-semibold text-[#F59E0B]">Diagnostic Summary</h3>
           <div className="text-xs text-[#F8FAFC]/70">
             {analysis?.plantName} · {analysis?.fileName} · audit date {diagnosticResult.audit_date}
-            {analysis && plantName.trim() !== analysis.plantName && (
+            {analysis && (plantName.trim() || 'Unnamed plant') !== analysis.plantName && (
               <span className="block text-[#F59E0B] mt-1">
                 Plant name changed since this analysis. Upload the file again to use the new name in the brief.
               </span>

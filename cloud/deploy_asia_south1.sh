@@ -12,6 +12,8 @@ KMS_KEYRING="operationalyst-kms-mum"
 KMS_KEY="audit-ephemeral-dek"
 KMS_KEY_RESOURCE="projects/${PROJECT_ID}/locations/${REGION}/keyRings/${KMS_KEYRING}/cryptoKeys/${KMS_KEY}"
 SERVICE_ACCOUNT="${SERVICE_ACCOUNT:-operationalyst-worker@${PROJECT_ID}.iam.gserviceaccount.com}"
+# Identity Cloud Scheduler uses to call the service (defaults to the runtime account).
+SCHEDULER_SERVICE_ACCOUNT="${SCHEDULER_SERVICE_ACCOUNT:-${SERVICE_ACCOUNT}}"
 
 echo "=== [1/4] Verifying Cloud KMS KeyRing & DEK in ${REGION} ==="
 gcloud kms keyrings describe "${KMS_KEYRING}" --location="${REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1 || \
@@ -52,7 +54,8 @@ gcloud scheduler jobs create http operationalyst-delcert-day14-purge \
   --time-zone="Asia/Kolkata" \
   --uri="${SERVICE_URL}/v1/retention/delcert-sweep" \
   --http-method="POST" \
-  --oidc-service-account-email="${SERVICE_ACCOUNT}" \
+  --oidc-service-account-email="${SCHEDULER_SERVICE_ACCOUNT}" \
+  --oidc-token-audience="${SERVICE_URL}" \
   --project="${PROJECT_ID}" \
   || gcloud scheduler jobs update http operationalyst-delcert-day14-purge \
     --location="${REGION}" \
@@ -60,7 +63,8 @@ gcloud scheduler jobs create http operationalyst-delcert-day14-purge \
     --time-zone="Asia/Kolkata" \
     --uri="${SERVICE_URL}/v1/retention/delcert-sweep" \
     --http-method="POST" \
-    --oidc-service-account-email="${SERVICE_ACCOUNT}" \
+    --oidc-service-account-email="${SCHEDULER_SERVICE_ACCOUNT}" \
+    --oidc-token-audience="${SERVICE_URL}" \
     --project="${PROJECT_ID}"
 
 echo "Deployment complete: ${REGION} Cloud Run + Cloud KMS Day-14 DELCERT Purge active."

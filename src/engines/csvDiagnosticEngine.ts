@@ -143,10 +143,17 @@ function toPaise(inr: number): number {
 
 /** Splits a finite number into exact decimal digits and scale, e.g. 1.005 -> 1005n, 3. */
 function exactDecimal(n: number): { digits: bigint; scale: number } | null {
-  const m = /^(-?)(\d+)(?:\.(\d+))?$/.exec(String(n));
+  // String(n) is the shortest exact form, possibly in exponent notation ("1e-7").
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(String(n));
   if (!m) return null;
   const frac = m[3] ?? '';
-  return { digits: BigInt(`${m[1]}${m[2]}${frac}`), scale: frac.length };
+  let digits = BigInt(`${m[1]}${m[2]}${frac}`);
+  let scale = frac.length - Number(m[4] ?? 0);
+  if (scale < 0) {
+    digits *= 10n ** BigInt(-scale);
+    scale = 0;
+  }
+  return { digits, scale };
 }
 
 /**

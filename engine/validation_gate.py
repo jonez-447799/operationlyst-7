@@ -152,12 +152,16 @@ def parse_strict_decimal(val: object) -> Decimal:
     if isinstance(val, int):
         return Decimal(val)
     if isinstance(val, str):
-        cleaned = val.strip()
+        # Unwrap the "/-" suffix and accounting brackets before matching the
+        # currency marker, so "2,50,000 Rs/-" and "(2,50,000 Rs)" both parse.
+        cleaned = _TRAILING_PAISE_SLASH_RE.sub("", val.strip()).strip()
+        negative_brackets = cleaned.startswith("(") and cleaned.endswith(")")
+        if negative_brackets:
+            cleaned = cleaned[1:-1].strip()
         cleaned = _CURRENCY_RE.sub("", cleaned)
-        cleaned = _TRAILING_PAISE_SLASH_RE.sub("", cleaned)
         cleaned = cleaned.replace(",", "").strip()
-        if cleaned.startswith("(") and cleaned.endswith(")"):
-            cleaned = "-" + cleaned[1:-1].strip()
+        if negative_brackets:
+            cleaned = "-" + cleaned
         if not cleaned or cleaned.lower() in {"nan", "inf", "-inf", "+inf", "null", "none", "tbd"}:
             raise ValueError(f"Invalid numeric string: {val!r}")
         try:

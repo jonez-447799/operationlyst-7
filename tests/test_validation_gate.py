@@ -122,3 +122,13 @@ def test_ist_utc_schedule_alignment():
     assert schedule.sku_teaser_24h_due_ist == schedule.intake_ist + timedelta(hours=24)
     assert schedule.diagnostic_48h_due_ist == schedule.intake_ist + timedelta(hours=48)
     assert schedule.delcert_14d_purge_utc == intake + timedelta(days=14)
+
+
+@pytest.mark.parametrize("raw", ["250000 Rs/-", "2,50,000 Rs./-"])
+def test_parse_strict_decimal_rupee_suffix_with_paise_slash(raw):
+    assert parse_strict_decimal(raw) == Decimal("250000")
+
+
+@pytest.mark.parametrize("raw", ["(250000 Rs)", "(Rs. 2,50,000)", "(2,50,000)"])
+def test_parse_strict_decimal_bracketed_negative_rupee_amounts(raw):
+    assert parse_strict_decimal(raw) == Decimal("-250000")

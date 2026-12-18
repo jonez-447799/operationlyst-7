@@ -119,5 +119,9 @@ jobs:
       - name: Deploy Decimal engine to Cloud Run (Mumbai, asia-south1)
         if: env.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && env.GCP_SERVICE_ACCOUNT != '' && env.GCP_PROJECT_ID != ''
         env:
-          SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          # Separate identities: GCP_SERVICE_ACCOUNT above only deploys. The running
+          # engine and the Scheduler caller get their own least-privilege accounts;
+          # when these are unset the script uses operationalyst-worker@<project>.
+          SERVICE_ACCOUNT: ${{ secrets.GCP_RUNTIME_SERVICE_ACCOUNT }}
+          SCHEDULER_SERVICE_ACCOUNT: ${{ secrets.GCP_SCHEDULER_SERVICE_ACCOUNT }}
         run: bash cloud/deploy_asia_south1.sh

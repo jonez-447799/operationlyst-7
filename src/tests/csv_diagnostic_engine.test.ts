@@ -158,3 +158,33 @@ test('the result carries the audit date it was computed for', async () => {
   const res = await runCsvDiagnostic(CANONICAL_TALLY_EXPORT, AUDIT_DATE);
   assert.equal(res.audit_date, AUDIT_DATE);
 });
+
+test('exponent-form inputs get the same exact half-up paise as their decimal equivalents', () => {
+  assert.equal(lineValuePaise(0.0000001, 2250000), 23);
+  assert.equal(lineValuePaise(0.000001, 225000), 23);
+  assert.equal(lineValuePaise(1.5e-7, 1500000), 23);
+});
+
+test('22% carrying burn is rounded half-up on paise (5.75 -> 1.27, not 1.26)', async () => {
+  const res = await runCsvDiagnostic('SKU,Qty,UnitCost,DaysIdle\nA-1,1,5.75,181\n', AUDIT_DATE);
+  assert.equal(res.dead_stock_inr, 5.75);
+  assert.equal(res.annual_carrying_burn_inr, 1.27);
+});
+
+test('"Rs/-" suffix and bracketed rupee amounts are read in full', async () => {
+  const res = await runCsvDiagnostic(
+    'SKU,Qty,UnitCost,DaysIdle\nA-1,1,250000 Rs/-,200\nA-2,1,"2,50,000 Rs.",200\n',
+    AUDIT_DATE
+  );
+  assert.equal(res.quarantined_rows, 0);
+  assert.equal(res.dead_stock_inr, 500000);
+});
+
+test('canonical CSV path keeps an explicit ageDays instead of re-ageing it from the audit date', async () => {
+  const { parseAndNormalizeDirtyErpCsv } = await import('../engines/operationalystCanonicalEngines');
+  const res = await parseAndNormalizeDirtyErpCsv(
+    'Part_ID,Closing_Stock_Qty,Unit_Cost_INR,Last_Movement_Date,ageDays\nA-1,1,100,,400\n',
+    AUDIT_DATE
+  );
+  assert.equal(res.p1.deadStockValueOver180d, 100);
+});
