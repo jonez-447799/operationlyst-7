@@ -5,13 +5,15 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-cd-${{ github.ref }}
-  cancel-in-progress: true
+  # Superseded PR runs are cancelled, but a run on main is never cut off mid-deploy.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   security-scan:
@@ -90,6 +92,52 @@ jobs:
           vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
           vercel build --prod --token="$VERCEL_TOKEN"
           vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN"
+
+  deploy-github-pages:
+    # Same gate as Vercel and Cloud Run: publishes only after the security scan,
+    # Python tests and web build/tests pass for this commit on main.
+    needs: [security-scan, python-audit-tests, web-build-and-test]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    env:
+      DEPLOY_GITHUB_PAGES: ${{ vars.DEPLOY_GITHUB_PAGES }}
+    steps:
+      - name: Report that GitHub Pages deployment is not enabled
+        if: env.DEPLOY_GITHUB_PAGES != 'true'
+        run: echo "::warning title=GitHub Pages deploy skipped::Repository variable DEPLOY_GITHUB_PAGES is not 'true' (and Pages must be enabled in Settings > Pages), so this commit was NOT published to GitHub Pages."
+      - uses: actions/checkout@v4
+        if: env.DEPLOY_GITHUB_PAGES == 'true'
+      - uses: actions/setup-node@v4
+        if: env.DEPLOY_GITHUB_PAGES == 'true'
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Clean install from lockfile
+        if: env.DEPLOY_GITHUB_PAGES == 'true'
+        run: npm ci
+      - name: Build for GitHub Pages
+        if: env.DEPLOY_GITHUB_PAGES == 'true'
+        env:
+          # Project sites are served under /<repository-name>/; set PAGES_BASE_PATH=/ for a custom domain.
+          VITE_BASE_PATH: ${{ vars.PAGES_BASE_PATH || format('/{0}/', github.event.repository.name) }}
+        run: npm run build
+      - uses: actions/configure-pages@v5
+        if: env.DEPLOY_GITHUB_PAGES == 'true'
+      - uses: actions/upload-pages-artifact@v3
+        if: env.DEPLOY_GITHUB_PAGES == 'true'
+        with:
+          path: ./dist
+      - name: Deploy to GitHub Pages
+        id: deployment
+        if: env.DEPLOY_GITHUB_PAGES == 'true'
+        uses: actions/deploy-pages@v4
 
   deploy-backend-cloudrun:
     needs: [security-scan, python-audit-tests, web-build-and-test]
