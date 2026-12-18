@@ -188,3 +188,14 @@ test('canonical CSV path keeps an explicit ageDays instead of re-ageing it from 
   );
   assert.equal(res.p1.deadStockValueOver180d, 100);
 });
+
+test('currency markers, brackets and "/-" are accepted in any order', async () => {
+  const res = await runCsvDiagnostic(
+    'SKU,Qty,UnitCost,DaysIdle\nA-1,1,250000/- Rs,200\nA-2,1,250000/- INR,200\nA-3,1,"₹(1,000)",200\n',
+    AUDIT_DATE
+  );
+  // A-3 is a negative cost (accounting brackets) and must be quarantined, not summed.
+  assert.equal(res.total_skus, 2);
+  assert.equal(res.dead_stock_inr, 500000);
+  assert.deepEqual(res.quarantine_reasons, { INVALID_COST: 1 });
+});

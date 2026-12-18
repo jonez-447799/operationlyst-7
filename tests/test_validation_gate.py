@@ -132,3 +132,13 @@ def test_parse_strict_decimal_rupee_suffix_with_paise_slash(raw):
 @pytest.mark.parametrize("raw", ["(250000 Rs)", "(Rs. 2,50,000)", "(2,50,000)"])
 def test_parse_strict_decimal_bracketed_negative_rupee_amounts(raw):
     assert parse_strict_decimal(raw) == Decimal("-250000")
+
+
+@pytest.mark.parametrize("raw", ["₹(250000)", "INR (250000)", "(250000 Rs)"])
+def test_parse_strict_decimal_currency_outside_or_inside_brackets(raw):
+    assert parse_strict_decimal(raw) == Decimal("-250000")
+
+
+@pytest.mark.parametrize("raw", ["250000/- Rs", "250000/- INR", "250000 Rs/-"])
+def test_parse_strict_decimal_slash_and_currency_suffix_in_either_order(raw):
+    assert parse_strict_decimal(raw) == Decimal("250000")

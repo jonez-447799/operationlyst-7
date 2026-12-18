@@ -4,6 +4,12 @@ set -euo pipefail
 # Operationalyst-7 Deterministic Python Decimal Engine — Cloud Run Deployment (Mumbai)
 # Enforces asia-south1 data residency, non-public IAM invocation, and Day-14 Cloud KMS DELCERT purge.
 
+# Prerequisites (one-time, outside this script):
+#   - The runtime service account (SERVICE_ACCOUNT, default operationalyst-worker@<project>)
+#     must exist, and the deploying identity needs roles/iam.serviceAccountUser on it.
+#   - The Scheduler caller (SCHEDULER_SERVICE_ACCOUNT, default: the runtime account) needs
+#     roles/run.invoker on the Cloud Run service, or scheduled calls are rejected with 403.
+#   - NOTE: /v1/retention/delcert-sweep does not delete anything yet (see engine/cli.py).
 PROJECT_ID="${GCP_PROJECT_ID:?Set GCP_PROJECT_ID before running}"
 REGION="asia-south1"
 SERVICE_NAME="operationalyst-decimal-engine"

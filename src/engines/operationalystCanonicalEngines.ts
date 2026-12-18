@@ -341,18 +341,21 @@ export function parseIndianNumber(val: string | number | undefined | null): numb
   let clean = val.toString().trim();
   if (!clean) return NaN;
 
-  // Handle accounting negative parentheses e.g. (₹1,250.00) -> -1250.00
+  // Peel off the "/-" suffix, accounting brackets and currency markers in any
+  // order until nothing changes, so "₹(1,250)", "(1,250 Rs)", "1,250 Rs/-" and
+  // "1,250/- Rs" all parse. "Rs" / "Rs." is stripped only as a prefix to a number
+  // or as a trailing suffix, so a typo like "Rs..50" stays invalid.
   let isNegativeParen = false;
-  if (/^\(.*\)$/.test(clean)) {
-    isNegativeParen = true;
-    clean = clean.slice(1, -1).trim();
+  for (let pass = 0; pass < 4; pass++) {
+    const before = clean;
+    clean = clean.replace(/\/-\s*$/, '').trim();
+    if (/^\(.*\)$/.test(clean)) {
+      isNegativeParen = true;
+      clean = clean.slice(1, -1).trim();
+    }
+    clean = clean.replace(/₹|\bINR\b|\bRS\b\.?(?=\s*[-+(\d])|\bRS\b\.?\s*$/gi, '').trim();
+    if (clean === before) break;
   }
-
-  // "Rs" / "Rs." is stripped only as a prefix to a number ("Rs. 2,50,000", "Rs.2,50,000")
-  // or as a trailing suffix ("2,50,000 Rs"), so a typo like "Rs..50" stays invalid.
-  // The "/-" suffix goes first so a trailing "Rs" in "2,50,000 Rs/-" is still recognised.
-  clean = clean.replace(/\/-\s*$/, '').trim();
-  clean = clean.replace(/₹|\bINR\b|\bRS\b\.?(?=\s*[-+(\d])|\bRS\b\.?\s*$/gi, '');
   clean = clean.replace(/\s*(Nos|Kg|Kgs|Mtr|Mtrs|Pcs|Boxes|Units|Ltr|Ltrs)\b\.?/gi, '');
   clean = clean.replace(/\s*(Cr|Dr)\b/gi, '');
   clean = clean.replace(/,/g, '');

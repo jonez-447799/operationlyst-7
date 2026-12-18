@@ -152,13 +152,20 @@ def parse_strict_decimal(val: object) -> Decimal:
     if isinstance(val, int):
         return Decimal(val)
     if isinstance(val, str):
-        # Unwrap the "/-" suffix and accounting brackets before matching the
-        # currency marker, so "2,50,000 Rs/-" and "(2,50,000 Rs)" both parse.
-        cleaned = _TRAILING_PAISE_SLASH_RE.sub("", val.strip()).strip()
-        negative_brackets = cleaned.startswith("(") and cleaned.endswith(")")
-        if negative_brackets:
-            cleaned = cleaned[1:-1].strip()
-        cleaned = _CURRENCY_RE.sub("", cleaned)
+        # Peel off the "/-" suffix, accounting brackets and currency markers in any
+        # order until nothing changes, so "₹(2,50,000)", "(2,50,000 Rs)",
+        # "2,50,000 Rs/-" and "2,50,000/- Rs" all parse; "Rs..50" stays invalid.
+        cleaned = val.strip()
+        negative_brackets = False
+        for _ in range(4):
+            before = cleaned
+            cleaned = _TRAILING_PAISE_SLASH_RE.sub("", cleaned).strip()
+            if cleaned.startswith("(") and cleaned.endswith(")"):
+                negative_brackets = True
+                cleaned = cleaned[1:-1].strip()
+            cleaned = _CURRENCY_RE.sub("", cleaned).strip()
+            if cleaned == before:
+                break
         cleaned = cleaned.replace(",", "").strip()
         if negative_brackets:
             cleaned = "-" + cleaned
