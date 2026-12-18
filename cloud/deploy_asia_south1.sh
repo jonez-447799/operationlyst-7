@@ -9,7 +9,6 @@ set -euo pipefail
 #     must exist, and the deploying identity needs roles/iam.serviceAccountUser on it.
 #   - The Scheduler caller (SCHEDULER_SERVICE_ACCOUNT, default: the runtime account) needs
 #     roles/run.invoker on the Cloud Run service, or scheduled calls are rejected with 403.
-#   - The deployer needs roles/artifactregistry.reader to resolve the built image digest.
 #   - NOTE: /v1/retention/delcert-sweep returns 501 (the engine stores no client data), so the
 #     nightly Scheduler job is only registered when ENABLE_DELCERT_SCHEDULER=1.
 PROJECT_ID="${GCP_PROJECT_ID:?Set GCP_PROJECT_ID before running}"
@@ -41,10 +40,13 @@ gcloud kms keys describe "${KMS_KEY}" --keyring="${KMS_KEYRING}" --location="${R
     --project="${PROJECT_ID}"
 
 echo "=== [2/4] Building & Pushing Container Image ==="
-gcloud builds submit --config cloud/cloudbuild.yaml --substitutions "_IMAGE=${IMAGE}" .
-IMAGE_DIGEST="$(gcloud artifacts docker images describe "${IMAGE}" --project="${PROJECT_ID}" --format='value(image_summary.digest)')"
-if [ -z "${IMAGE_DIGEST}" ]; then
-  echo "Could not resolve the digest of ${IMAGE}; refusing to deploy an unpinned image." >&2
+# Take the digest from this build's own result (not a later tag lookup), so the
+# release is exactly what this invocation built even if the tag is reassigned.
+# --suppress-logs keeps stdout to the formatted result; full logs stay in Cloud Build.
+IMAGE_DIGEST="$(gcloud builds submit --config cloud/cloudbuild.yaml --substitutions "_IMAGE=${IMAGE}" \
+  --project="${PROJECT_ID}" --suppress-logs --format='value(results.images[0].digest)' .)"
+if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "Could not read a valid image digest from this build (got: '${IMAGE_DIGEST}'); refusing to deploy." >&2
   exit 1
 fi
 DEPLOY_IMAGE="${IMAGE_REPO}@${IMAGE_DIGEST}"
@@ -93,6 +95,15 @@ else
   echo "=== [4/4] Skipping the Day-14 DELCERT sweep scheduler ==="
   echo "WARNING: no Day-14 purge is active. This engine stores no client data and its sweep endpoint performs no deletion." >&2
   echo "Run Day-14 deletion where client data is stored; set ENABLE_DELCERT_SCHEDULER=1 only once that exists." >&2
+  # A job created by an earlier run of this script would keep calling the endpoint
+  # (now 501), so pause it if it exists; a missing job is fine.
+  if gcloud scheduler jobs describe operationalyst-delcert-day14-purge \
+      --location="${REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud scheduler jobs pause operationalyst-delcert-day14-purge \
+      --location="${REGION}" --project="${PROJECT_ID}" \
+      && echo "Paused the existing operationalyst-delcert-day14-purge job." >&2 \
+      || echo "WARNING: could not pause the existing operationalyst-delcert-day14-purge job." >&2
+  fi
 fi
 
 echo "Deployment complete: ${SERVICE_NAME} in ${REGION} running ${DEPLOY_IMAGE}."
