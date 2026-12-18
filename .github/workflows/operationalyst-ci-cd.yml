@@ -80,6 +80,9 @@ jobs:
       VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
     steps:
       - uses: actions/checkout@v4
+      - name: Report that Vercel deployment is not configured
+        if: env.VERCEL_TOKEN == '' || env.VERCEL_ORG_ID == '' || env.VERCEL_PROJECT_ID == ''
+        run: echo "::warning title=Vercel deploy skipped::VERCEL_TOKEN, VERCEL_ORG_ID or VERCEL_PROJECT_ID is not set, so this commit was NOT published to Vercel by this workflow."
       - name: Deploy to Vercel (production)
         if: env.VERCEL_TOKEN != '' && env.VERCEL_ORG_ID != '' && env.VERCEL_PROJECT_ID != ''
         run: |
@@ -101,6 +104,9 @@ jobs:
       GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
     steps:
       - uses: actions/checkout@v4
+      - name: Report that Cloud Run deployment is not configured
+        if: env.GCP_WORKLOAD_IDENTITY_PROVIDER == '' || env.GCP_SERVICE_ACCOUNT == '' || env.GCP_PROJECT_ID == ''
+        run: echo "::warning title=Cloud Run deploy skipped::GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT or GCP_PROJECT_ID is not set, so the Decimal engine was NOT deployed by this workflow."
       - name: Authenticate to Google Cloud
         if: env.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && env.GCP_SERVICE_ACCOUNT != '' && env.GCP_PROJECT_ID != ''
         uses: google-github-actions/auth@v2

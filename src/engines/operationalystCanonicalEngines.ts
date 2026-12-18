@@ -348,8 +348,9 @@ export function parseIndianNumber(val: string | number | undefined | null): numb
     clean = clean.slice(1, -1).trim();
   }
 
-  // "Rs" must be a whole word with an optional dot, so "Rs. 2,50,000" does not leave ".250000" (= 0.25)
-  clean = clean.replace(/₹|\bINR\b|\bRS\b\.?/gi, '');
+  // "Rs" / "Rs." is stripped only as a prefix to a number ("Rs. 2,50,000", "Rs.2,50,000")
+  // or as a trailing suffix ("2,50,000 Rs"), so a typo like "Rs..50" stays invalid.
+  clean = clean.replace(/₹|\bINR\b|\bRS\b\.?(?=\s*[-+(\d])|\bRS\b\.?\s*$/gi, '');
   clean = clean.replace(/\/-\s*$/, '');
   clean = clean.replace(/\s*(Nos|Kg|Kgs|Mtr|Mtrs|Pcs|Boxes|Units|Ltr|Ltrs)\b\.?/gi, '');
   clean = clean.replace(/\s*(Cr|Dr)\b/gi, '');
@@ -513,9 +514,13 @@ export function normalizeErpStockRegister(
       mapped.Last_Movement_Date ??
       raw.Last_Movement_Date ??
       raw.last_movement_date;
-    const lastMovementDate = parseErpDate(
-      rawMoveCandidate !== undefined ? String(rawMoveCandidate) : undefined
-    );
+    // A blank movement date is treated as moved on the audit date, not on the
+    // machine's current UTC date, so results do not depend on when they are run.
+    const hasMoveDate =
+      rawMoveCandidate !== undefined &&
+      rawMoveCandidate !== null &&
+      String(rawMoveCandidate).trim() !== '';
+    const lastMovementDate = parseErpDate(hasMoveDate ? String(rawMoveCandidate) : auditDate);
 
     const parsedAge = parseIndianNumber(raw.ageDays);
     const computedAge = computeAgeDaysBetween(lastMovementDate, auditDate);

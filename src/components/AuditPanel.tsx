@@ -3,6 +3,18 @@ import { PDFDownloadLink } from '@react-pdf/renderer';
 import { CfoBriefPdf } from './CfoBriefPdf';
 import { runCsvDiagnostic, todayIsoIst, DiagnosticResult } from '../engines/csvDiagnosticEngine';
 
+/** A result together with the file and labels it was produced from. */
+interface BoundDiagnostic {
+  result: DiagnosticResult;
+  plantName: string;
+  fileName: string;
+}
+
+const describeQuarantine = (reasons: Record<string, number>) =>
+  Object.entries(reasons)
+    .map(([reason, count]) => `${reason.replace(/_/g, ' ').toLowerCase()} ×${count}`)
+    .join(', ');
+
 const formatInr = (amount: number) =>
   `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
@@ -11,7 +23,8 @@ export const AuditPanel: React.FC = () => {
   const [freightLeak, setFreightLeak] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [diagnosticResult, setDiagnosticResult] = useState<DiagnosticResult | null>(null);
+  const [analysis, setAnalysis] = useState<BoundDiagnostic | null>(null);
+  const diagnosticResult = analysis?.result ?? null;
 
   useEffect(() => {
     const apiUrl = import.meta.env.VITE_FREIGHT_API_URL;
@@ -30,28 +43,35 @@ export const AuditPanel: React.FC = () => {
   }, []);
 
   const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
+    const input = event.target;
+    const file = input.files?.[0];
     if (!file) return;
 
+    // A new upload replaces the previous result, so a rejected file can never
+    // leave an earlier brief downloadable as if it were current.
     setLoading(true);
     setError(null);
+    setAnalysis(null);
+    const boundPlantName = plantName.trim() || 'Unnamed plant';
 
     try {
       const text = await file.text();
-      const res = await runCsvDiagnostic(text);
+      const res = await runCsvDiagnostic(text, todayIsoIst());
       if (res.total_skus === 0) {
         throw new Error(
           res.quarantined_rows > 0
-            ? `No usable rows: all ${res.quarantined_rows} rows were quarantined (blank SKU, negative stock or invalid cost).`
+            ? `No usable rows: all ${res.quarantined_rows} rows were quarantined (${describeQuarantine(res.quarantine_reasons)}).`
             : 'No stock rows found. Check that the file has a header row and the columns listed above.'
         );
       }
-      setDiagnosticResult(res);
+      setAnalysis({ result: res, plantName: boundPlantName, fileName: file.name });
     } catch (err: any) {
       console.error(err);
       setError(err?.message || 'Failed to process CSV diagnostic.');
     } finally {
       setLoading(false);
+      // Let the same file be chosen again after it has been corrected.
+      input.value = '';
     }
   };
 
@@ -93,7 +113,7 @@ export const AuditPanel: React.FC = () => {
         </div>
       </div>
 
-      <div className="border border-dashed border-[#F59E0B]/50 rounded-lg p-6 text-center bg-[#121212]/50">
+      <div className="border border-dashed border-[#F59E0B]/50 rounded-lg p-6 text-center bg-[#121212]/50 focus-within:ring-2 focus-within:ring-[#F59E0B] focus-within:ring-offset-2 focus-within:ring-offset-black">
         <label className="cursor-pointer inline-flex flex-col items-center justify-center space-y-2">
           <span className="text-sm font-medium text-[#F59E0B]">
             {loading ? 'Running in-browser diagnostic...' : 'Upload Stock Register CSV (Tally / SAP / Busy)'}
@@ -106,7 +126,7 @@ export const AuditPanel: React.FC = () => {
             accept=".csv"
             onChange={handleFileUpload}
             disabled={loading}
-            className="hidden"
+            className="sr-only"
           />
         </label>
       </div>
@@ -120,6 +140,14 @@ export const AuditPanel: React.FC = () => {
       {diagnosticResult && (
         <div className="space-y-4 bg-[#121212] p-5 rounded-lg border border-[#F59E0B]/30">
           <h3 className="text-lg font-semibold text-[#F59E0B]">Diagnostic Summary</h3>
+          <div className="text-xs text-[#F8FAFC]/70">
+            {analysis?.plantName} · {analysis?.fileName} · audit date {diagnosticResult.audit_date}
+            {analysis && plantName.trim() !== analysis.plantName && (
+              <span className="block text-[#F59E0B] mt-1">
+                Plant name changed since this analysis. Upload the file again to use the new name in the brief.
+              </span>
+            )}
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-center">
             <div className="p-3 bg-black rounded border border-[#F8FAFC]/10">
               <div className="text-2xl font-bold text-[#F8FAFC]">{diagnosticResult.total_skus}</div>
@@ -146,9 +174,7 @@ export const AuditPanel: React.FC = () => {
             {diagnosticResult.quarantined_rows > 0 && (
               <div className="text-[#F59E0B]">
                 {diagnosticResult.quarantined_rows} row(s) quarantined and excluded:{' '}
-                {Object.entries(diagnosticResult.quarantine_reasons)
-                  .map(([reason, count]) => `${reason.replace(/_/g, ' ').toLowerCase()} ×${count}`)
-                  .join(', ')}
+                {describeQuarantine(diagnosticResult.quarantine_reasons)}
               </div>
             )}
           </div>
@@ -157,13 +183,14 @@ export const AuditPanel: React.FC = () => {
             <PDFDownloadLink
               document={
                 <CfoBriefPdf
-                  plantName={plantName}
-                  auditDate={todayIsoIst()}
+                  plantName={analysis?.plantName ?? plantName}
+                  auditDate={diagnosticResult.audit_date}
+                  sourceFileName={analysis?.fileName}
                   result={diagnosticResult}
                   freightCorridorLeakInr={freightLeak}
                 />
               }
-              fileName={`CFO_Brief_${plantName.replace(/\s+/g, '_')}.pdf`}
+              fileName={`CFO_Brief_${(analysis?.plantName ?? plantName).replace(/[^A-Za-z0-9]+/g, '_')}_${diagnosticResult.audit_date}.pdf`}
               className="px-4 py-2 bg-[#F59E0B] hover:bg-[#F59E0B]/80 text-black font-semibold text-sm rounded shadow transition-colors"
             >
               {({ loading: pdfLoading }) =>

@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  lineValuePaise,
   parseInventoryCsv,
   runCsvDiagnostic,
   todayIsoIst,
@@ -98,4 +99,62 @@ test('blank SKUs, negative stock, negative cost and ghost stock are quarantined,
 test('audit date defaults to the calendar date in India, not UTC', () => {
   assert.equal(todayIsoIst(new Date('2026-12-17T20:00:00Z')), '2026-12-18');
   assert.equal(todayIsoIst(new Date('2026-12-17T10:00:00Z')), '2026-12-17');
+});
+
+test('line values are exact to the paise with half-up rounding, matching Python Decimal', () => {
+  assert.equal(lineValuePaise(1, 1.005), 101);
+  assert.equal(lineValuePaise(3, 0.335), 101);
+  assert.equal(lineValuePaise(2, 0.0025), 1);
+  assert.equal(lineValuePaise(7, 123456.785), 86419750);
+});
+
+test('a half-paise line is rounded up in the totals, not down', async () => {
+  const res = await runCsvDiagnostic('SKU,Qty,UnitCost,DaysIdle\nA-1,1,1.005,10\n', AUDIT_DATE);
+  assert.equal(res.total_book_value_inr, 1.01);
+});
+
+test('a blank alias column never overwrites a populated one, in either header order', async () => {
+  for (const csv of [
+    'SKU,Qty,DaysIdle,Unit_Cost,UnitCost\nA-1,1,181,100,\n',
+    'SKU,Qty,DaysIdle,UnitCost,Unit_Cost\nA-1,1,181,,100\n',
+  ]) {
+    const res = await runCsvDiagnostic(csv, AUDIT_DATE);
+    assert.equal(res.total_skus, 1);
+    assert.equal(res.quarantined_rows, 0);
+    assert.equal(res.dead_stock_inr, 100);
+  }
+});
+
+test('a pre-filled vendorHash column is dropped, never passed through as a pseudonym', async () => {
+  const parsed = await parseInventoryCsv(
+    'SKU,Qty,UnitCost,DaysIdle,vendorHash\nA-1,1,100,200,Sri Murugan Traders\n',
+    AUDIT_DATE
+  );
+  assert.equal(parsed.records[0].vendor, 'VND_UNSPECIFIED');
+  const res = await runCsvDiagnostic(
+    'SKU,Qty,UnitCost,DaysIdle,vendorHash\nA-1,1,100,200,Sri Murugan Traders\n',
+    AUDIT_DATE
+  );
+  assert.ok(!JSON.stringify(res).includes('Murugan'));
+});
+
+test('a blank movement date counts as moved on the audit date, whenever the code runs', async () => {
+  const csv = 'Part_ID,Closing_Stock_Qty,Unit_Cost_INR,Last_Movement_Date\nA-1,1,100,\n';
+  for (const auditDate of ['2025-01-01', '2030-06-30']) {
+    const res = await runCsvDiagnostic(csv, auditDate);
+    assert.equal(res.total_skus, 1);
+    assert.equal(res.dead_stock_inr, 0);
+  }
+});
+
+test('a malformed "Rs..50" cost is quarantined as invalid, not read as 0.50', async () => {
+  const res = await runCsvDiagnostic('SKU,Qty,UnitCost,DaysIdle\nA-1,1,Rs..50,200\nA-2,1,Rs. 50,200\n', AUDIT_DATE);
+  assert.equal(res.total_skus, 1);
+  assert.deepEqual(res.quarantine_reasons, { INVALID_COST: 1 });
+  assert.equal(res.dead_stock_inr, 50);
+});
+
+test('the result carries the audit date it was computed for', async () => {
+  const res = await runCsvDiagnostic(CANONICAL_TALLY_EXPORT, AUDIT_DATE);
+  assert.equal(res.audit_date, AUDIT_DATE);
 });

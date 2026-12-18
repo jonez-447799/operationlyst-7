@@ -41,6 +41,8 @@ export interface InventoryRecord {
 }
 
 export interface DiagnosticResult {
+  /** The date (IST, YYYY-MM-DD) the idle days were measured to. */
+  audit_date: string;
   total_skus: number;
   total_book_value_inr: number;
   dead_stock_inr: number;
@@ -62,6 +64,7 @@ export interface DiagnosticResult {
 }
 
 export interface ParsedInventory {
+  auditDate: string;
   records: InventoryRecord[];
   quarantined: QuarantinedRow[];
   ghostStockRows: number;
@@ -102,9 +105,22 @@ function remapShorthandHeaders(rows: Array<Record<string, string>>): {
   const remapped = rows.map((row) => {
     const out: Record<string, string> = {};
     for (const [key, value] of Object.entries(row)) {
-      const target = SHORTHAND_HEADER_TO_RAW_KEY[compactHeader(key)];
-      if (target) originalHeaderByKey.set(target, key);
-      out[target ?? key] = value;
+      const compact = compactHeader(key);
+      // Only pseudonyms generated in this browser may reach the result, so a
+      // pre-filled vendorHash column (which could hold a real name) is dropped.
+      if (compact === 'vendorhash') continue;
+      const target = SHORTHAND_HEADER_TO_RAW_KEY[compact];
+      if (!target) {
+        out[key] = value;
+        continue;
+      }
+      // When several columns map to one field (e.g. Unit_Cost and UnitCost),
+      // the first populated one wins and a blank one never overwrites it.
+      if (String(value ?? '').trim() === '') continue;
+      const existing = out[target];
+      if (existing !== undefined && String(existing).trim() !== '') continue;
+      out[target] = value;
+      originalHeaderByKey.set(target, key);
     }
     return out;
   });
@@ -123,6 +139,30 @@ export function todayIsoIst(now: Date = new Date()): string {
 
 function toPaise(inr: number): number {
   return Math.round(inr * 100);
+}
+
+/** Splits a finite number into exact decimal digits and scale, e.g. 1.005 -> 1005n, 3. */
+function exactDecimal(n: number): { digits: bigint; scale: number } | null {
+  const m = /^(-?)(\d+)(?:\.(\d+))?$/.exec(String(n));
+  if (!m) return null;
+  const frac = m[3] ?? '';
+  return { digits: BigInt(`${m[1]}${m[2]}${frac}`), scale: frac.length };
+}
+
+/**
+ * quantity x unit cost in paise, multiplied exactly in decimal and rounded
+ * half-up (as Python Decimal ROUND_HALF_UP does), so 1 x 1.005 = 101 paise.
+ */
+export function lineValuePaise(quantity: number, unitCost: number): number {
+  const q = exactDecimal(quantity);
+  const c = exactDecimal(unitCost);
+  if (!q || !c) return toPaise(quantity * unitCost);
+  const numerator = q.digits * c.digits * 100n;
+  const denominator = 10n ** BigInt(q.scale + c.scale);
+  const negative = numerator < 0n;
+  const magnitude = negative ? -numerator : numerator;
+  const rounded = (magnitude * 2n + denominator) / (denominator * 2n);
+  return Number(negative ? -rounded : rounded);
 }
 
 function fromPaise(paise: number): number {
@@ -163,6 +203,7 @@ export async function parseInventoryCsv(
   }
 
   return {
+    auditDate,
     records,
     quarantined: quarantinedRows,
     ghostStockRows,
@@ -186,14 +227,16 @@ export async function parseAndAnonymizeCsv(
  */
 export function summarizeInventory(
   parsed: Pick<ParsedInventory, 'records'> &
-    Partial<Pick<ParsedInventory, 'quarantined' | 'ghostStockRows' | 'strippedVendorColumns'>>
+    Partial<
+      Pick<ParsedInventory, 'auditDate' | 'quarantined' | 'ghostStockRows' | 'strippedVendorColumns'>
+    >
 ): DiagnosticResult {
   const { records } = parsed;
 
   const normalized = records.map((r) => {
     const isCriticalSpare =
       r.isCriticalSpare || CRITICAL_PROTECTED_SPARE_SKUS.has(r.sku.toUpperCase());
-    const lineValue = fromPaise(toPaise(r.quantity * r.unitCost));
+    const lineValue = fromPaise(lineValuePaise(r.quantity, r.unitCost));
     return {
       skuId: r.sku,
       itemDescription: r.sku,
@@ -245,6 +288,7 @@ export function summarizeInventory(
   }
 
   return {
+    audit_date: parsed.auditDate ?? todayIsoIst(),
     total_skus: records.length,
     total_book_value_inr: p1.totalInventoryValue,
     dead_stock_inr: p1.deadStockValueOver180d,

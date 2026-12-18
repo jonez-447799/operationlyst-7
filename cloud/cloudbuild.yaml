@@ -1,0 +1,9 @@
+# Builds the Decimal engine image from cloud/Dockerfile with the repository root
+# as the build context (the Dockerfile copies engine/). `gcloud builds submit`
+# has no --file flag, so the Dockerfile path is passed to docker here instead.
+# Used by cloud/deploy_asia_south1.sh: --substitutions=_IMAGE=<full image tag>
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ['build', '-f', 'cloud/Dockerfile', '-t', '${_IMAGE}', '.']
+images:
+  - '${_IMAGE}'

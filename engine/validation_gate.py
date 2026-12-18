@@ -91,8 +91,9 @@ INTERNAL_QA_BATCH_OP_2026_001 = {
 
 _OWASP_LEADING_TRIGGER_RE = re.compile(r"^[\s\x00-\x1f]*[=+\-@\t\r|]+")
 _TRAILING_PAISE_SLASH_RE = re.compile(r"/-\s*$")
-# "Rs" is a whole word with an optional dot, so "Rs. 2,50,000" parses instead of failing
-_CURRENCY_RE = re.compile(r"(?:₹|\bINR\b|\bRS\b\.?)", re.IGNORECASE)
+# "Rs" / "Rs." is stripped only as a prefix to a number ("Rs. 2,50,000", "Rs.2,50,000")
+# or as a trailing suffix ("2,50,000 Rs"), so a typo like "Rs..50" stays invalid.
+_CURRENCY_RE = re.compile(r"(?:₹|\bINR\b|\bRS\b\.?(?=\s*[-+(\d])|\bRS\b\.?\s*$)", re.IGNORECASE)
 
 
 def quantize_paise(val: Decimal) -> Decimal:

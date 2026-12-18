@@ -120,6 +120,8 @@ export interface CfoBriefPdfProps {
   plantName: string;
   auditDate: string;
   result: DiagnosticResult;
+  /** Name of the uploaded file the figures came from. */
+  sourceFileName?: string;
   /** Optional estimate typed in by the visitor; 0 means not assessed. */
   freightCorridorLeakInr?: number;
 }
@@ -135,6 +137,7 @@ export const CfoBriefPdf: React.FC<CfoBriefPdfProps> = ({
   plantName,
   auditDate,
   result,
+  sourceFileName,
   freightCorridorLeakInr = 0,
 }) => {
   const topIdle = result.slowMovingItems.slice(0, 12);
@@ -147,6 +150,9 @@ export const CfoBriefPdf: React.FC<CfoBriefPdfProps> = ({
           <Text style={styles.subtitle}>
             {plantName} · Audit date {auditDate} · Page 1 of 2
           </Text>
+          {sourceFileName ? (
+            <Text style={styles.subtitle}>Source file: {sourceFileName}</Text>
+          ) : null}
         </View>
 
         <View style={styles.section}>

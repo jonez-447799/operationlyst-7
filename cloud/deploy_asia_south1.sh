@@ -27,7 +27,7 @@ gcloud kms keys describe "${KMS_KEY}" --keyring="${KMS_KEYRING}" --location="${R
     --project="${PROJECT_ID}"
 
 echo "=== [2/4] Building & Pushing Container Image ==="
-gcloud builds submit --tag "${IMAGE}" --file cloud/Dockerfile .
+gcloud builds submit --config cloud/cloudbuild.yaml --substitutions "_IMAGE=${IMAGE}" .
 
 echo "=== [3/4] Deploying Cloud Run Worker to ${REGION} (asia-south1) ==="
 gcloud run deploy "${SERVICE_NAME}" \

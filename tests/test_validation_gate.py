@@ -42,6 +42,18 @@ def test_parse_strict_decimal_rupee_prefixes(raw):
     assert parse_strict_decimal(raw) == Decimal("250000")
 
 
+@pytest.mark.parametrize("raw", ["2,50,000 Rs", "2,50,000 Rs."])
+def test_parse_strict_decimal_rupee_suffixes(raw):
+    assert parse_strict_decimal(raw) == Decimal("250000")
+
+
+@pytest.mark.parametrize("raw", ["Rs..50", "Rs.", "Rs"])
+def test_parse_strict_decimal_rejects_malformed_rupee_amounts(raw):
+    # A doubled separator is a typo, not 0.50; it must be rejected (and quarantined upstream).
+    with pytest.raises(ValueError):
+        parse_strict_decimal(raw)
+
+
 def test_vendor_stripping():
     v1 = strip_vendor_identifier(" Acme Corp ", client_salt="test_salt")
     v2 = strip_vendor_identifier("ACME CORP", client_salt="test_salt")

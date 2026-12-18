@@ -601,15 +601,14 @@ export default function App() {
           </div>
         )}
 
-        {activeNav === 'sandbox' && (
-          <div className="space-y-6">
-            <h2 className="text-xl font-bold text-white">Free Diagnostic Sandbox</h2>
-            <div className="text-xs text-slate-300 leading-relaxed max-w-3xl">
-              Test your stock CSV in complete privacy. Parsing, SHA-256 vendor anonymization and the dead-stock query all run inside your browser; nothing is uploaded. Critical CNC/VMC breakdown spares (including SP-2210) are always shielded from the idle-stock hitlist.
-            </div>
-            <AuditPanel />
+        {/* Kept mounted (only hidden) so a finished diagnostic survives switching tabs. */}
+        <div className={activeNav === 'sandbox' ? 'space-y-6' : 'hidden'}>
+          <h2 className="text-xl font-bold text-white">Free Diagnostic Sandbox</h2>
+          <div className="text-xs text-slate-300 leading-relaxed max-w-3xl">
+            Test your stock CSV in complete privacy. Parsing, SHA-256 vendor anonymization and the dead-stock query all run inside your browser; nothing is uploaded. Critical CNC/VMC breakdown spares (including SP-2210) are always shielded from the idle-stock hitlist.
           </div>
-        )}
+          <AuditPanel />
+        </div>
 
         {activeNav === 'brief' && (
           <div className="space-y-6">
