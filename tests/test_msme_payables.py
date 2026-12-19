@@ -242,3 +242,14 @@ def test_raw_msme_text_is_never_rendered():
     assert pkg.portions[0].msme_type == "Micro"
     cells = " ".join(str(c) for ws in pkg.workbook.worksheets for r in ws.iter_rows(values_only=True) for c in r if c)
     assert "UDYAM-XX" not in cells
+
+
+def test_short_name_inside_another_suppliers_invoice_is_redacted():
+    """CodeRabbit PR #2 round 3 follow-up: "3M" inside another supplier's invoice "INV3M001"."""
+    rows = [_one(supplier="3M", invoice_no="A-1", invoice_date="01-12-2026", amount="100", outstanding="100"),
+            _one(supplier="Supplier R", invoice_no="INV3M001", invoice_date="01-12-2026", amount="50",
+                 outstanding="50")]
+    pkg = run_payables_check(rows, AS_OF, "X")
+    assert {p.invoice_no for p in pkg.portions} == {"A-1", "INV[supplier]001"}
+    cells = " ".join(str(c) for ws in pkg.workbook.worksheets for r in ws.iter_rows(values_only=True) for c in r if c)
+    assert "3M" not in cells and "3M" not in pkg.brief_html

@@ -212,6 +212,11 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
     notes: list[str] = []
     source_total = Decimal(0)  # bill amounts of every accepted row, as supplied or rebuilt
     has_agreement_col = any("written_agreement" in r for r in rows)
+    # Every supplier's name, longest first, is removed from every invoice number (not only
+    # from that supplier's own bills), whatever its length or spacing. A short name may
+    # occasionally blank part of an unrelated reference: the safe direction.
+    all_names = sorted({(r.get("supplier") or "").strip() for r in rows} - {""}, key=len, reverse=True)
+    name_patterns = [_name_pattern(nm) for nm in all_names]
     if rows and not has_agreement_col:
         notes.append("No written-agreement column: the 15-day limit was applied to every bill.")
 
@@ -220,8 +225,8 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
         name = get("supplier")
         supplier_id = strip_vendor_identifier(name, client_salt) if name else ""
         invoice_no = strip_owasp_formula_prefix(get("invoice_no"))
-        if name:
-            invoice_no = _name_pattern(name).sub("[supplier]", invoice_no)
+        for pattern in name_patterns:
+            invoice_no = pattern.sub("[supplier]", invoice_no)
         invoice_no = invoice_no[:40]
 
         def reject(reason: str) -> None:
@@ -447,16 +452,21 @@ def run_payables_check(rows: list[dict[str, str]], as_of: date, plant_name: str 
     reconciled = sum((totals[s] for s in STATUSES), Decimal(0)) == totals["all"] == source_total
     # Every client-supplied string that is rendered (plant label, invoice numbers, notes; MSME
     # types are shown as fixed labels) is checked for every supplier name, ignoring case and
-    # spacing. Names of 4+ characters match anywhere, even run into other letters; shorter
-    # names must stand alone, so "3M" is caught but the letters of ordinary words are not.
+    # spacing. Names of 4+ characters match anywhere, even run into other letters; outside
+    # invoice numbers, shorter names must stand alone so ordinary words do not trip the check.
+    # Invoice numbers have had every supplier name removed, so any name of any length still
+    # found inside one is a leak.
     names = {(r.get("supplier") or "").strip() for r in rows} - {""}
-    rendered = [pkg.plant_name] + [p.invoice_no for p in portions] + [p.note for p in portions]
-    rendered += [p.msme_type for p in portions] + [q["invoice_no"] for q in quarantine]
+    invoices = [p.invoice_no for p in portions] + [q["invoice_no"] for q in quarantine]
+    rendered = [pkg.plant_name, *invoices] + [p.note for p in portions] + [p.msme_type for p in portions]
     squeezed = "|".join(re.sub(r"\s+", "", field).upper() for field in rendered)  # one field never runs into the next
+    squeezed_invoices = "|".join(re.sub(r"\s+", "", field).upper() for field in invoices)
     spaced = "\n".join(rendered).upper()
 
     def leaks(name: str) -> bool:
         compact = re.sub(r"\s+", "", name).upper()
+        if compact in squeezed_invoices:
+            return True
         if len(compact) >= 4:
             return compact in squeezed
         return re.search(r"(?<![A-Z0-9])" + _name_pattern(name).pattern + r"(?![A-Z0-9])", spaced,
