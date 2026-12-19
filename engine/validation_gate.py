@@ -91,7 +91,11 @@ INTERNAL_QA_BATCH_OP_2026_001 = {
 
 _OWASP_LEADING_TRIGGER_RE = re.compile(r"^[\s\x00-\x1f]*[=+\-@\t\r|]+")
 _TRAILING_PAISE_SLASH_RE = re.compile(r"/-\s*$")
-_CURRENCY_RE = re.compile(r"(?:₹|\bINR\b|\bRS\.?\b)", re.IGNORECASE)
+# Unit words ERP exports append to quantities (Tally: "13062 Nos"); same list as the TS parser.
+_UNIT_SUFFIX_RE = re.compile(r"\s*\b(nos|kg|kgs|mtr|mtrs|pcs|boxes|units|ltr|ltrs)\b\.?\s*$", re.IGNORECASE)
+# "Rs" / "Rs." is stripped only as a prefix to a number ("Rs. 2,50,000", "Rs.2,50,000")
+# or as a trailing suffix ("2,50,000 Rs"), so a typo like "Rs..50" stays invalid.
+_CURRENCY_RE = re.compile(r"(?:₹|\bINR\b|\bRS\b\.?(?=\s*[-+(\d])|\bRS\b\.?\s*$)", re.IGNORECASE)
 
 
 def quantize_paise(val: Decimal) -> Decimal:
@@ -150,12 +154,23 @@ def parse_strict_decimal(val: object) -> Decimal:
     if isinstance(val, int):
         return Decimal(val)
     if isinstance(val, str):
+        # Peel off the "/-" suffix, accounting brackets and currency markers in any
+        # order until nothing changes, so "₹(2,50,000)", "(2,50,000 Rs)",
+        # "2,50,000 Rs/-" and "2,50,000/- Rs" all parse; "Rs..50" stays invalid.
         cleaned = val.strip()
-        cleaned = _CURRENCY_RE.sub("", cleaned)
-        cleaned = _TRAILING_PAISE_SLASH_RE.sub("", cleaned)
+        negative_brackets = False
+        for _ in range(4):
+            before = cleaned
+            cleaned = _UNIT_SUFFIX_RE.sub("", _TRAILING_PAISE_SLASH_RE.sub("", cleaned)).strip()
+            if cleaned.startswith("(") and cleaned.endswith(")"):
+                negative_brackets = True
+                cleaned = cleaned[1:-1].strip()
+            cleaned = _CURRENCY_RE.sub("", cleaned).strip()
+            if cleaned == before:
+                break
         cleaned = cleaned.replace(",", "").strip()
-        if cleaned.startswith("(") and cleaned.endswith(")"):
-            cleaned = "-" + cleaned[1:-1].strip()
+        if negative_brackets:
+            cleaned = "-" + cleaned
         if not cleaned or cleaned.lower() in {"nan", "inf", "-inf", "+inf", "null", "none", "tbd"}:
             raise ValueError(f"Invalid numeric string: {val!r}")
         try:
@@ -208,33 +223,55 @@ def strip_vendor_columns_from_records(
     return cleaned_records, sorted(stripped_cols)
 
 
+# Tally Prime / SAP / Busy header aliases for the 5 canonical columns. Mirrors
+# P1_HEADER_ALIASES in src/utils/columnAliasResolver.ts (kept in sync by
+# tests/test_deliverables.py) so the paid engine reads the same files as the sandbox.
+P1_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
+    "sku_code": (
+        "part_id", "item_code", "sku", "sku_code", "part_no", "part_number", "matnr", "stock_item_code",
+        "material_code", "material", "material_no", "item_no", "item_number", "item_id", "product_code",
+        "stock_code", "part_code", "code",
+    ),
+    "item_name": (
+        "part_description", "description", "stock_item_name", "material_description", "maktx", "particulars",
+        "item_name", "part_name", "material_name", "item_description", "name",
+    ),
+    "qty_on_hand": (
+        "closing_stock_qty", "qty", "closing_balance", "closing_qty", "labst", "quantity_on_hand", "stock_qty",
+        "qty_on_hand", "unrestricted_stock", "balance_qty", "closing_stock", "quantity",
+    ),
+    "unit_cost_inr": (
+        "unit_cost_inr", "rate", "std_rate", "standard_rate", "unit_price", "closing_rate", "verpr", "standard_cost",
+        "unit_valuation", "cost_rate", "unit_cost", "valuation_rate", "moving_avg_price", "price_inr", "rate_inr", "cost",
+    ),
+    "last_movement_date": (
+        "last_movement_date", "last_issue_date", "last_voucher_date", "last_txn_date", "movement_date", "budat",
+        "last_movement", "last_consumption_date", "voucher_date", "posting_date", "last_sale_date",
+    ),
+}
+_ALIAS_TO_CANONICAL = {alias: canon for canon, aliases in P1_HEADER_ALIASES.items() for alias in aliases}
+
+
+def normalize_header_key(raw: object) -> str:
+    """Same rule as normalizeHeaderKey() in the TypeScript resolver."""
+    key = str(raw or "").strip().lower().replace("₹", "inr").replace("%", "pct")
+    return re.sub(r"[^a-z0-9]+", "_", key).strip("_")
+
+
 def normalize_5_col_dataframe(df: pl.DataFrame) -> pl.DataFrame:
-    """Map canonical 5-column ERP headers (Part_ID, Part_Description, etc.) into engine column names."""
-    alias_map = {
-        "part_id": "sku_code",
-        "part_description": "item_name",
-        "closing_stock_qty": "qty_on_hand",
-        "unit_cost_inr": "unit_cost_inr",
-        "last_movement_date": "last_movement_date",
-        "sku": "sku_code",
-        "item_code": "sku_code",
-        "stock_item_code": "sku_code",
-        "particulars": "item_name",
-        "description": "item_name",
-        "closing_balance": "qty_on_hand",
-        "stock_qty": "qty_on_hand",
-        "std_rate": "unit_cost_inr",
-        "unit_cost": "unit_cost_inr",
-        "rate": "unit_cost_inr",
-        "last_voucher_date": "last_movement_date",
-    }
+    """Map Tally / SAP / Busy / canonical headers onto the engine's 5 column names.
+
+    The first matching column wins for each canonical field; extra columns are kept.
+    """
     rename_dict: dict[str, str] = {}
-    existing_targets = set(df.columns)
+    taken = {c for c in df.columns if c in P1_HEADER_ALIASES}
     for col in df.columns:
-        norm = col.strip().lower().replace(" ", "_")
-        target = alias_map.get(norm)
-        if target and target not in existing_targets and target not in rename_dict.values():
+        if col in P1_HEADER_ALIASES:
+            continue
+        target = _ALIAS_TO_CANONICAL.get(normalize_header_key(col))
+        if target and target not in taken:
             rename_dict[col] = target
+            taken.add(target)
     return df.rename(rename_dict) if rename_dict else df
 
 
@@ -313,11 +350,14 @@ def run_7_rule_erp_sanitizer(
             .map_elements(strip_owasp_formula_prefix, return_dtype=pl.Utf8)
             .alias("item_name"),
         )
-        .filter(
-            pl.col("sku_code").is_not_null()
-            & (pl.col("sku_code").str.len_chars() > 0)
-            & pl.col("item_name").is_not_null()
-            & (pl.col("item_name").str.len_chars() > 0)
+        # A blank description falls back to the SKU (as the sandbox does) instead of the
+        # row being silently dropped, which would understate book value. Blank SKUs are
+        # quarantined below (R4), not dropped.
+        .with_columns(
+            pl.when(pl.col("item_name").is_null() | (pl.col("item_name").str.len_chars() == 0))
+            .then(pl.col("sku_code"))
+            .otherwise(pl.col("item_name"))
+            .alias("item_name")
         )
     )
 
@@ -341,7 +381,9 @@ def run_7_rule_erp_sanitizer(
     )
 
     is_valid_shape = (
-        pl.col("qty_on_hand").is_not_null()
+        pl.col("sku_code").is_not_null()
+        & (pl.col("sku_code").str.len_chars() > 0)
+        & pl.col("qty_on_hand").is_not_null()
         & pl.col("unit_cost_inr").is_not_null()
         & pl.col("last_movement_date").is_not_null()
         & (pl.col("unit_cost_inr") >= Decimal("0"))

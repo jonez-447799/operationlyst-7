@@ -27,6 +27,14 @@ jobs:
           node-version: '20'
           cache: 'npm'
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Decimal Engine Dependencies (used by the OP-11 bridge test)
+        run: pip install polars pydantic openpyxl
+
       - name: Install Node Dependencies
         run: npm install
 

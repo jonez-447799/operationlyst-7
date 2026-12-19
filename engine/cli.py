@@ -11,6 +11,7 @@ from typing import Any
 
 import polars as pl
 
+from engine.deliverables import ENGINE_VERSION, run_full_audit
 from engine.validation_gate import (
     DEFAULT_PROTECTED_SPARE_SKUS,
     MsmePayableInvoice,
@@ -36,36 +37,12 @@ def execute_deterministic_audit_payload(payload: dict[str, Any]) -> dict[str, An
     plant_code = str(payload.get("plantCode") or "PLANT-01").strip().upper()
     client_salt = str(payload.get("clientSalt") or "")
 
-    stripped_rows, stripped_pii_cols = strip_vendor_columns_from_records(rows, client_salt=client_salt)
-    string_rows = [
-        {k: ("" if v is None else str(v)) for k, v in r.items()}
-        for r in stripped_rows
-    ]
-    df = pl.DataFrame(string_rows)
-    df = normalize_5_col_dataframe(df)
+    # Builds the real 8-tab workbook and CFO brief and enforces G1-G8 on what was
+    # produced (raises "Poka-Yoke Release Blocked: ..." if any gate fails).
+    pkg = run_full_audit(rows, audit_as_of, plant_name=plant_code, client_salt=client_salt)
+    report, metrics, stripped_pii_cols = pkg.report, pkg.metrics, pkg.stripped_pii_columns
+    now_utc = pkg.generated_utc
 
-    report = run_7_rule_erp_sanitizer(
-        df,
-        audit_as_of=audit_as_of,
-        protected_spare_skus=DEFAULT_PROTECTED_SPARE_SKUS,
-    )
-    metrics = compute_p1_metrics_decimal(report.clean_df, audit_as_of=audit_as_of)
-
-    now_utc = datetime.now(timezone.utc)
-    retention_days = int(os.environ.get("DELCERT_RETENTION_DAYS", "14"))
-    purge_utc = now_utc + timedelta(days=min(max(retention_days, 1), 14))
-
-    gate = PokaYokeReleaseGateInput(
-        raw_input_sha256=report.raw_input_sha256,
-        clean_output_sha256=report.clean_output_sha256,
-        workbook_sheet_count=len(WORKBOOK_8_TABS),
-        cfo_brief_present=True,
-        sp_2210_shield_verified=True,
-        reconciled_stock_value_inr=report.reconciled_stock_value_inr,
-        reported_total_value_inr=metrics["total_book_value_inr"],
-        delcert_purge_scheduled_utc=purge_utc,
-        audit_completed_utc=now_utc,
-    )
     schedule = build_op_workflow_schedule(
         plant_code=plant_code,
         raw_input_sha256=report.raw_input_sha256,
@@ -83,16 +60,17 @@ def execute_deterministic_audit_payload(payload: dict[str, Any]) -> dict[str, An
 
     return {
         "ok": True,
-        "engine": "operationalyst-python-decimal-v2.1",
+        "engine": ENGINE_VERSION,
         "idempotencyKey": schedule.idempotency_key,
         "rawInputSha256": report.raw_input_sha256,
         "cleanOutputSha256": report.clean_output_sha256,
         "strippedPiiColumns": stripped_pii_cols,
         "validRowCount": len(report.clean_df),
         "quarantinedRowCount": len(report.quarantine_df),
-        "workbookTabCount": gate.workbook_sheet_count,
+        "workbookTabCount": pkg.gates["workbook_sheet_count"],
         "workbookTabs": list(WORKBOOK_8_TABS),
-        "pokaYokePassed": True,
+        "pokaYokePassed": pkg.gates["all_passed"],
+        "releaseGates": pkg.gates,
         "delcertPurgeUtc": schedule.delcert_14d_purge_utc.isoformat(),
         "rulesApplied": list(report.rules_applied),
         "metricsInr": {k: str(v) for k, v in metrics.items()},
@@ -100,7 +78,7 @@ def execute_deterministic_audit_payload(payload: dict[str, Any]) -> dict[str, An
     }
 
 
-def serve_http(port: int) -> None:
+def build_server(port: int, host: str = "0.0.0.0") -> ThreadingHTTPServer:
     class AuditHandler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, body: dict[str, Any]) -> None:
             raw = json.dumps(body).encode("utf-8")
@@ -125,12 +103,20 @@ def serve_http(port: int) -> None:
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path == "/v1/retention/delcert-sweep":
+                # This engine is stateless: it computes on the request body and stores
+                # no client data, so there is nothing here to purge. Answer honestly
+                # instead of reporting a successful sweep; Day-14 deletion has to run
+                # where client data is actually stored.
                 self._send_json(
-                    200,
+                    501,
                     {
-                        "ok": True,
-                        "retentionDays": int(os.environ.get("DELCERT_RETENTION_DAYS", "14")),
-                        "region": os.environ.get("CLOUD_REGION", "asia-south1"),
+                        "ok": False,
+                        "error": "not_implemented",
+                        "deleted": 0,
+                        "message": (
+                            "This service stores no client data, so it performs no Day-14 purge. "
+                            "Nothing was deleted. Run deletion where client data is stored."
+                        ),
                         "checkedAtUtc": datetime.now(timezone.utc).isoformat(),
                     },
                 )
@@ -154,8 +140,11 @@ def serve_http(port: int) -> None:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-    server = ThreadingHTTPServer(("0.0.0.0", port), AuditHandler)
-    server.serve_forever()
+    return ThreadingHTTPServer((host, port), AuditHandler)
+
+
+def serve_http(port: int) -> None:
+    build_server(port).serve_forever()
 
 
 if __name__ == "__main__":

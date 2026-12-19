@@ -33,6 +33,27 @@ def test_parse_strict_decimal():
         parse_strict_decimal("inf")
 
 
+@pytest.mark.parametrize(
+    "raw",
+    ["Rs. 2,50,000", "Rs.2,50,000", "Rs 2,50,000", "RS. 2,50,000/-", "₹ 2,50,000", "INR 2,50,000"],
+)
+def test_parse_strict_decimal_rupee_prefixes(raw):
+    # Tally commonly prints "Rs. 2,50,000"; it must parse in full, never fail or shrink to 0.25.
+    assert parse_strict_decimal(raw) == Decimal("250000")
+
+
+@pytest.mark.parametrize("raw", ["2,50,000 Rs", "2,50,000 Rs."])
+def test_parse_strict_decimal_rupee_suffixes(raw):
+    assert parse_strict_decimal(raw) == Decimal("250000")
+
+
+@pytest.mark.parametrize("raw", ["Rs..50", "Rs.", "Rs"])
+def test_parse_strict_decimal_rejects_malformed_rupee_amounts(raw):
+    # A doubled separator is a typo, not 0.50; it must be rejected (and quarantined upstream).
+    with pytest.raises(ValueError):
+        parse_strict_decimal(raw)
+
+
 def test_vendor_stripping():
     v1 = strip_vendor_identifier(" Acme Corp ", client_salt="test_salt")
     v2 = strip_vendor_identifier("ACME CORP", client_salt="test_salt")
@@ -101,3 +122,23 @@ def test_ist_utc_schedule_alignment():
     assert schedule.sku_teaser_24h_due_ist == schedule.intake_ist + timedelta(hours=24)
     assert schedule.diagnostic_48h_due_ist == schedule.intake_ist + timedelta(hours=48)
     assert schedule.delcert_14d_purge_utc == intake + timedelta(days=14)
+
+
+@pytest.mark.parametrize("raw", ["250000 Rs/-", "2,50,000 Rs./-"])
+def test_parse_strict_decimal_rupee_suffix_with_paise_slash(raw):
+    assert parse_strict_decimal(raw) == Decimal("250000")
+
+
+@pytest.mark.parametrize("raw", ["(250000 Rs)", "(Rs. 2,50,000)", "(2,50,000)"])
+def test_parse_strict_decimal_bracketed_negative_rupee_amounts(raw):
+    assert parse_strict_decimal(raw) == Decimal("-250000")
+
+
+@pytest.mark.parametrize("raw", ["₹(250000)", "INR (250000)", "(250000 Rs)"])
+def test_parse_strict_decimal_currency_outside_or_inside_brackets(raw):
+    assert parse_strict_decimal(raw) == Decimal("-250000")
+
+
+@pytest.mark.parametrize("raw", ["250000/- Rs", "250000/- INR", "250000 Rs/-"])
+def test_parse_strict_decimal_slash_and_currency_suffix_in_either_order(raw):
+    assert parse_strict_decimal(raw) == Decimal("250000")

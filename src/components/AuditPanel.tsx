@@ -1,18 +1,30 @@
 import React, { useState, useEffect } from 'react';
 import { PDFDownloadLink } from '@react-pdf/renderer';
 import { CfoBriefPdf } from './CfoBriefPdf';
-import {
-  parseAndAnonymizeCsv,
-  runDuckDbDiagnostic,
-  DiagnosticResult
-} from '../engines/csvDiagnosticEngine';
+import { runCsvDiagnostic, todayIsoIst, DiagnosticResult } from '../engines/csvDiagnosticEngine';
+
+/** A result together with the file and labels it was produced from. */
+interface BoundDiagnostic {
+  result: DiagnosticResult;
+  plantName: string;
+  fileName: string;
+}
+
+const describeQuarantine = (reasons: Record<string, number>) =>
+  Object.entries(reasons)
+    .map(([reason, count]) => `${reason.replace(/_/g, ' ').toLowerCase()} ×${count}`)
+    .join(', ');
+
+const formatInr = (amount: number) =>
+  `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 export const AuditPanel: React.FC = () => {
   const [plantName, setPlantName] = useState<string>('Chennai Plant 01');
-  const [freightLeak, setFreightLeak] = useState<number>(1250000);
+  const [freightLeak, setFreightLeak] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [diagnosticResult, setDiagnosticResult] = useState<DiagnosticResult | null>(null);
+  const [analysis, setAnalysis] = useState<BoundDiagnostic | null>(null);
+  const diagnosticResult = analysis?.result ?? null;
 
   useEffect(() => {
     const apiUrl = import.meta.env.VITE_FREIGHT_API_URL;
@@ -31,22 +43,35 @@ export const AuditPanel: React.FC = () => {
   }, []);
 
   const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
+    const input = event.target;
+    const file = input.files?.[0];
     if (!file) return;
 
+    // A new upload replaces the previous result, so a rejected file can never
+    // leave an earlier brief downloadable as if it were current.
     setLoading(true);
     setError(null);
+    setAnalysis(null);
+    const boundPlantName = plantName.trim() || 'Unnamed plant';
 
     try {
       const text = await file.text();
-      const records = await parseAndAnonymizeCsv(text);
-      const res = await runDuckDbDiagnostic(records);
-      setDiagnosticResult(res);
+      const res = await runCsvDiagnostic(text, todayIsoIst());
+      if (res.total_skus === 0) {
+        throw new Error(
+          res.quarantined_rows > 0
+            ? `No usable rows: all ${res.quarantined_rows} rows were quarantined (${describeQuarantine(res.quarantine_reasons)}).`
+            : 'No stock rows found. Check that the file has a header row and the columns listed above.'
+        );
+      }
+      setAnalysis({ result: res, plantName: boundPlantName, fileName: file.name });
     } catch (err: any) {
       console.error(err);
       setError(err?.message || 'Failed to process CSV diagnostic.');
     } finally {
       setLoading(false);
+      // Let the same file be chosen again after it has been corrected.
+      input.value = '';
     }
   };
 
@@ -57,7 +82,7 @@ export const AuditPanel: React.FC = () => {
           In-Browser CSV Diagnostic & Freight Corridor Audit
         </h2>
         <p className="text-sm text-[#F8FAFC]/70 mt-1">
-          SHA-256 Client-Side Anonymization & DuckDB-Wasm Dead Stock Engine
+          SHA-256 client-side vendor anonymization · runs entirely in your browser
         </p>
       </div>
 
@@ -76,32 +101,32 @@ export const AuditPanel: React.FC = () => {
         </div>
         <div>
           <label className="block text-xs font-semibold uppercase tracking-wider text-[#F8FAFC]/80 mb-2">
-            90-Day Freight Corridor Leak (INR)
+            90-Day Freight Leak Estimate (INR, optional)
           </label>
           <input
             type="number"
             value={freightLeak}
             onChange={(e) => setFreightLeak(Number(e.target.value) || 0)}
             className="w-full bg-[#121212] border border-[#F59E0B]/40 rounded px-3 py-2 text-[#F8FAFC] focus:outline-none focus:border-[#F59E0B]"
-            placeholder="1250000"
+            placeholder="0 = not assessed"
           />
         </div>
       </div>
 
-      <div className="border border-dashed border-[#F59E0B]/50 rounded-lg p-6 text-center bg-[#121212]/50">
+      <div className="border border-dashed border-[#F59E0B]/50 rounded-lg p-6 text-center bg-[#121212]/50 focus-within:ring-2 focus-within:ring-[#F59E0B] focus-within:ring-offset-2 focus-within:ring-offset-black">
         <label className="cursor-pointer inline-flex flex-col items-center justify-center space-y-2">
           <span className="text-sm font-medium text-[#F59E0B]">
-            {loading ? 'Processing CSV with DuckDB-Wasm...' : 'Upload 6-Column Inventory CSV'}
+            {loading ? 'Running in-browser diagnostic...' : 'Upload Stock Register CSV (Tally / SAP / Busy)'}
           </span>
           <span className="text-xs text-[#F8FAFC]/60">
-            Columns: SKU, Vendor, Qty, UnitCost, DaysIdle, IsCriticalSpare
+            Columns: Part_ID, Part_Description, Closing_Stock_Qty, Unit_Cost_INR, Last_Movement_Date (or SKU, Qty, UnitCost, DaysIdle). Vendor columns are hashed before processing.
           </span>
           <input
             type="file"
             accept=".csv"
             onChange={handleFileUpload}
             disabled={loading}
-            className="hidden"
+            className="sr-only"
           />
         </label>
       </div>
@@ -115,6 +140,14 @@ export const AuditPanel: React.FC = () => {
       {diagnosticResult && (
         <div className="space-y-4 bg-[#121212] p-5 rounded-lg border border-[#F59E0B]/30">
           <h3 className="text-lg font-semibold text-[#F59E0B]">Diagnostic Summary</h3>
+          <div className="text-xs text-[#F8FAFC]/70">
+            {analysis?.plantName} · {analysis?.fileName} · audit date {diagnosticResult.audit_date}
+            {analysis && (plantName.trim() || 'Unnamed plant') !== analysis.plantName && (
+              <span className="block text-[#F59E0B] mt-1">
+                Plant name changed since this analysis. Upload the file again to use the new name in the brief.
+              </span>
+            )}
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-center">
             <div className="p-3 bg-black rounded border border-[#F8FAFC]/10">
               <div className="text-2xl font-bold text-[#F8FAFC]">{diagnosticResult.total_skus}</div>
@@ -128,25 +161,36 @@ export const AuditPanel: React.FC = () => {
             </div>
             <div className="p-3 bg-black rounded border border-[#F8FAFC]/10">
               <div className="text-2xl font-bold text-[#F59E0B]">
-                ₹{diagnosticResult.dead_stock_inr.toLocaleString('en-IN')}
+                {formatInr(diagnosticResult.dead_stock_inr)}
               </div>
-              <div className="text-xs text-[#F8FAFC]/70 uppercase mt-1">Dead Stock (INR)</div>
+              <div className="text-xs text-[#F8FAFC]/70 uppercase mt-1">Dead Stock &gt;180d (INR)</div>
             </div>
+          </div>
+          <div className="text-xs text-[#F8FAFC]/70 space-y-1">
+            <div>
+              Book value checked: {formatInr(diagnosticResult.total_book_value_inr)} · Carrying burn on
+              dead stock (22%/yr): {formatInr(diagnosticResult.annual_carrying_burn_inr)}
+            </div>
+            {diagnosticResult.quarantined_rows > 0 && (
+              <div className="text-[#F59E0B]">
+                {diagnosticResult.quarantined_rows} row(s) quarantined and excluded:{' '}
+                {describeQuarantine(diagnosticResult.quarantine_reasons)}
+              </div>
+            )}
           </div>
 
           <div className="pt-4 flex justify-end">
             <PDFDownloadLink
               document={
                 <CfoBriefPdf
-                  companyName="Operationalyst Executive Diagnostic"
-                  plantName={plantName}
-                  deadStockInr={diagnosticResult.dead_stock_inr}
-                  shieldedSparesCount={diagnosticResult.shielded_spares_count}
+                  plantName={analysis?.plantName ?? plantName}
+                  auditDate={diagnosticResult.audit_date}
+                  sourceFileName={analysis?.fileName}
+                  result={diagnosticResult}
                   freightCorridorLeakInr={freightLeak}
-                  auditDate={new Date().toLocaleDateString('en-IN')}
                 />
               }
-              fileName={`CFO_Brief_${plantName.replace(/\s+/g, '_')}.pdf`}
+              fileName={`CFO_Brief_${(analysis?.plantName ?? plantName).replace(/[^A-Za-z0-9]+/g, '_')}_${diagnosticResult.audit_date}.pdf`}
               className="px-4 py-2 bg-[#F59E0B] hover:bg-[#F59E0B]/80 text-black font-semibold text-sm rounded shadow transition-colors"
             >
               {({ loading: pdfLoading }) =>
