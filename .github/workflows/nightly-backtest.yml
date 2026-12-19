@@ -1,0 +1,44 @@
+name: Nightly Engine Backtest
+
+# Engine QA agent: every night, regenerate the 23 synthetic stock registers
+# (canonical, Tally, SAP, Busy; 241,217 rows) and check the paid engine's
+# figures to the paisa through the same path as `python -m engine.deliver`.
+# A failure here means an engine change broke the numbers.
+
+on:
+  schedule:
+    - cron: '30 20 * * *'  # 02:00 IST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-backtest
+  cancel-in-progress: false
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install engine dependencies
+        run: pip install polars pydantic openpyxl
+
+      - name: Backtest 23 synthetic registers
+        run: PYTHONPATH=. python -m tests.backtest.run_backtest --report backtest-report.json
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-report
+          path: backtest-report.json
+          if-no-files-found: ignore
+          retention-days: 30

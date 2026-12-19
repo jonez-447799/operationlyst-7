@@ -80,7 +80,11 @@ def test_deliver_cli_writes_workbook_brief_and_summary_from_csv_and_xlsx(tmp_pat
     for src in (csv_path, xlsx_path):
         out = tmp_path / f"out_{src.suffix[1:]}"
         assert deliver_main(["--input", str(src), "--plant", "Hosur Unit 2", "--audit-date", AUDIT.isoformat(), "--out-dir", str(out)]) == 0
+        (run,) = list(out.iterdir())  # one new folder per run
+        assert run.name.startswith("Hosur_Unit_2_2026-12-19_run-")
+        out = run
         files = sorted(p.name for p in out.iterdir())
-        assert files == ["Hosur_Unit_2_2026-12-19_CFO_Brief.html", "Hosur_Unit_2_2026-12-19_Operationalyst_Workbook.xlsx",
-                         "Hosur_Unit_2_2026-12-19_summary.json"]
-        assert load_workbook(out / files[1]).sheetnames == list(WORKBOOK_8_TABS)
+        assert files[1:] == ["Hosur_Unit_2_2026-12-19_CFO_Brief.html",
+                             "Hosur_Unit_2_2026-12-19_Operationalyst_Workbook.xlsx", "Hosur_Unit_2_2026-12-19_summary.json"]
+        assert files[0].startswith("Case_Study_DRAFT_2026-12-19_") and "Hosur" not in files[0]
+        assert load_workbook(out / files[2]).sheetnames == list(WORKBOOK_8_TABS)

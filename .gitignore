@@ -13,3 +13,11 @@ __pycache__/
 
 # Client audit deliverables (contain client data; never commit)
 deliverables/
+
+# Rendered social assets (regenerated daily by the content agents)
+marketing_out/
+
+# Runtime stores written by the server (leads, workspaces, billing, alert logs, audit events).
+# They hold personal data and bank details: never commit them. The server creates each file
+# on first use.
+data/*.json

@@ -5,12 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  schedule:
-    - cron: '0 2 * * 1'
 
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
+    # Code scanning is free on public repositories only. Once this repository is
+    # private (it holds client-adjacent data), skip instead of failing every run;
+    # remove this line if GitHub Code Security is enabled.
+    if: ${{ github.event.repository.private != true }}
     runs-on: ubuntu-latest
     permissions:
       security-events: write
