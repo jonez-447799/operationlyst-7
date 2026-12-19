@@ -39,6 +39,7 @@ from engine.validation_gate import (
 )
 
 NO_AGREEMENT_DAYS = 15
+BRIEF_DUE_ROWS = 8  # keeps the brief on one A4 page; the workbook lists every bill
 MAX_AGREED_DAYS = 45
 
 PAYABLES_ALIASES: dict[str, tuple[str, ...]] = {
@@ -182,11 +183,12 @@ class PayablesPackage:
 
 
 def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = None,
-             client_salt: str = "") -> tuple[list[BillPortion], list[dict[str, str]], list[str]]:
+             client_salt: str = "") -> tuple[list[BillPortion], list[dict[str, str]], list[str], Decimal]:
     year_end = year_end or tax_year_end(as_of)
     portions: list[BillPortion] = []
     quarantine: list[dict[str, str]] = []
     notes: list[str] = []
+    source_total = Decimal(0)  # bill amounts of every accepted row, as supplied or rebuilt
     has_agreement_col = any("written_agreement" in r for r in rows)
     if rows and not has_agreement_col:
         notes.append("No written-agreement column: the 15-day limit was applied to every bill.")
@@ -268,6 +270,7 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
                 limit = MAX_AGREED_DAYS
                 note = f"Agreed {days_raw} days; the law caps it at {MAX_AGREED_DAYS}."
         due = base + timedelta(days=limit) if scope is None else None
+        source_total += amount
         common = dict(supplier_id=supplier_id, invoice_no=invoice_no, msme_type=msme_raw or "(not given)",
                       base_date=base, due_date=due)
 
@@ -293,7 +296,7 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
                 status = DUE_AFTER_YEAR_END
             portions.append(BillPortion(**common, amount=outstanding, paid=False, payment_date=None,
                                         status=status, note=note))
-    return portions, quarantine, notes
+    return portions, quarantine, notes, source_total
 
 
 _HEADER_FILL = PatternFill("solid", fgColor="0F172A")
@@ -374,14 +377,19 @@ def _build_brief(pkg: PayablesPackage) -> str:
         f"<tr><td>{esc(s)}</td><td class=r>{inr_text(t.get(s, Decimal(0)))}</td><td>{esc(ACTIONS[s])}</td></tr>"
         for s in STATUSES if t.get(s, Decimal(0)) > 0
     ) or "<tr><td colspan=3>No bills read.</td></tr>"
-    due = sorted((p for p in pkg.portions if not p.paid and p.status in (OVERDUE_NOW, DUE_BEFORE_YEAR_END)),
-                 key=lambda p: (p.due_date or date.max, -p.amount))[:12]
+    all_due = sorted((p for p in pkg.portions if not p.paid and p.status in (OVERDUE_NOW, DUE_BEFORE_YEAR_END)),
+                     key=lambda p: (p.due_date or date.max, -p.amount))
+    due = all_due[:BRIEF_DUE_ROWS]
+    short = lambda v: v if len(v) <= 24 else v[:23] + "…"  # noqa: E731
     due_rows = "".join(
         f"<tr><td>{p.due_date.strftime('%d %b %Y') if p.due_date else ''}</td><td>{esc(p.supplier_id)}</td>"
-        f"<td>{esc(p.invoice_no)}</td><td class=r>{inr_text(p.amount)}</td></tr>" for p in due
+        f"<td>{esc(short(p.invoice_no))}</td><td class=r>{inr_text(p.amount)}</td></tr>" for p in due
     ) or "<tr><td colspan=4>Nothing is overdue or due before year-end.</td></tr>"
+    if len(all_due) > len(due):
+        due_rows += (f"<tr><td colspan=4>+ {len(all_due) - len(due)} more bills, all listed in "
+                     f"02_Pay_Before_Year_End.</td></tr>")
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>MSME payables brief · {esc(pkg.plant_name)}</title>
-<style>{_BRIEF_CSS}</style></head><body>
+<style>{_BRIEF_CSS}body{{font-size:9.5pt}}td,th{{padding:3px 6px}}h2{{margin:10px 0 5px}}</style></head><body>
 <div class="band"><div><div class="brand">OPERATIONALYST</div><div class="bt">MSME Payables: Year-end Check</div></div>
 <div class="meta">{esc(pkg.plant_name)}<br>as of {pkg.as_of.strftime('%d %b %Y')} · tax year ends {ye}</div></div>
 <div class="tiles">
@@ -401,7 +409,7 @@ def run_payables_check(rows: list[dict[str, str]], as_of: date, plant_name: str 
                        client_salt: str = "", year_end: date | None = None, notes: list[str] | None = None
                        ) -> PayablesPackage:
     year_end = year_end or tax_year_end(as_of)
-    portions, quarantine, class_notes = classify(rows, as_of, year_end, client_salt)
+    portions, quarantine, class_notes, source_total = classify(rows, as_of, year_end, client_salt)
     totals: dict[str, Decimal] = {s: Decimal(0) for s in STATUSES}
     for p in portions:
         totals[p.status] += p.amount
@@ -413,7 +421,8 @@ def run_payables_check(rows: list[dict[str, str]], as_of: date, plant_name: str 
     pkg.brief_html = _build_brief(pkg)
 
     # Release checks: the statuses reconcile to the paisa, and no supplier name reaches the outputs.
-    reconciled = sum((totals[s] for s in STATUSES), Decimal(0)) == totals["all"]
+    # The statuses add up, and the portions add up to the accepted bills as supplied.
+    reconciled = sum((totals[s] for s in STATUSES), Decimal(0)) == totals["all"] == source_total
     # Every client-supplied string that is rendered (invoice numbers, MSME type, notes) is checked
     # for every supplier name, however short; the fixed report wording is not client data.
     names = {(r.get("supplier") or "").strip().upper() for r in rows} - {""}

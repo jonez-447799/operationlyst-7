@@ -48,7 +48,7 @@ DIALECTS = {
 def make(seed: int, n: int, dialect: str, anomalies: bool = True, stress: bool = False):
     global STRESS; STRESS = stress
     rnd = random.Random(seed)
-    rows, truth_rows = [], []
+    rows = []
     for i in range(n):
         sku = f"{rnd.choice(CATS)[:4]}-{seed:02d}{i:05d}"
         qty = Decimal(rnd.choices([rnd.randint(1, 20), rnd.randint(20, 200), rnd.randint(200, 2000)], [7, 2.5, 0.5])[0]) if not STRESS else \

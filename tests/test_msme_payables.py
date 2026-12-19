@@ -189,3 +189,35 @@ def test_short_supplier_name_inside_an_invoice_number_is_redacted():
     assert pkg.portions[0].invoice_no == "[supplier]-001"
     cells = " ".join(str(c) for ws in pkg.workbook.worksheets for r in ws.iter_rows(values_only=True) for c in r if c)
     assert "3M" not in cells and "3M" not in pkg.brief_html
+
+
+def test_separate_runs_keep_separate_receipts(tmp_path):
+    """CodeRabbit PR #2: a payables-only run must not overwrite the stock run's receipt."""
+    import json
+
+    from openpyxl import Workbook
+
+    stock = tmp_path / "stock.csv"
+    stock.write_text("Item Code,Item Name,Closing Qty,Rate,Last Movement Date\nB-1,Bolt,10,2.50,2025-01-01\n",
+                     encoding="utf-8")
+    pay = Workbook()
+    for r in MATRIX:
+        pay.active.append(r)
+    pay_path = tmp_path / "bills.xlsx"
+    pay.save(pay_path)
+    out = tmp_path / "out"
+    common = ["--plant", "Demo", "--audit-date", AS_OF.isoformat(), "--out-dir", str(out)]
+    assert deliver_main(["--input", str(stock), *common]) == 0
+    assert deliver_main(["--payables", str(pay_path), *common]) == 0
+    stock_receipt = json.loads((out / "Demo_2026-12-19_summary.json").read_text())
+    pay_receipt = json.loads((out / "Demo_2026-12-19_43Bh_summary.json").read_text())
+    assert stock_receipt["inr"]["total_book_value_inr"] == "25.00"
+    assert pay_receipt["msmePayables43Bh"]["releaseChecks"]["all_passed"] is True
+
+
+def test_brief_lists_at_most_eight_due_bills():
+    rows = [_one(supplier=f"Supplier {i:02d}", invoice_no=f"Z-{i}", invoice_date="01-11-2026", amount="10",
+                 outstanding="10") for i in range(20)]
+    pkg = run_payables_check(rows, AS_OF, "X")
+    assert pkg.brief_html.count("<td>Z-") == 8
+    assert "+ 12 more bills" in pkg.brief_html

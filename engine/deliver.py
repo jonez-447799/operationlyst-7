@@ -10,11 +10,13 @@ which is git-ignored because it holds client data):
 
   <plant>_<date>_Operationalyst_Workbook.xlsx   8-tab statutory workbook
   <plant>_<date>_CFO_Brief.html                 2-page A4 brief (print to PDF)
-  <plant>_<date>_summary.json                   headline figures and gate results
-  <plant>_<date>_Case_Study_DRAFT.html          anonymised one-page case study, to publish
-                                                only with the client's written permission
+  <plant>_<date>_summary.json                   stock run: headline figures and gate results
+  Case_Study_DRAFT_<date>_<input hash>.html     anonymised one-page case study (no client name,
+                                                even in the file name), to publish only with
+                                                the client's written permission
   <plant>_<date>_43Bh_MSME_Payables.xlsx        with --payables: 43B(h) / 37(2)(g) check
   <plant>_<date>_43Bh_Brief.html                with --payables: one-page year-end brief
+  <plant>_<date>_43Bh_summary.json              with --payables: its own receipt
 
 Nothing is written if any G1-G8 release gate fails.
 """
@@ -82,14 +84,21 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if not args.input and not args.payables:
         ap.error("give --input (stock export), --payables (bills payable), or both")
-    audit_date = date.fromisoformat(args.audit_date)
+    try:
+        audit_date = date.fromisoformat(args.audit_date)
+        year_end = date.fromisoformat(args.year_end) if args.year_end else None
+    except ValueError:
+        print("NOT DELIVERED: --audit-date and --year-end must be dates written YYYY-MM-DD.", file=sys.stderr)
+        return 1
     slug = re.sub(r"[^A-Za-z0-9]+", "_", args.plant).strip("_") or "Plant"
     stem = f"{slug}_{args.audit_date}"
 
     # Build everything in memory first; write nothing unless every check passes.
+    # Each workflow writes its own receipt, so a later stock-only or payables-only
+    # run never overwrites the record of the other one.
     outputs: dict[str, bytes] = {}
-    summary: dict[str, Any] = {"engine": ENGINE_VERSION, "plant": args.plant.strip() or "Plant 01",
-                               "auditAsOf": args.audit_date}
+    receipts: dict[str, dict[str, Any]] = {}
+    base = {"engine": ENGINE_VERSION, "plant": args.plant.strip() or "Plant 01", "auditAsOf": args.audit_date}
     try:
         if args.input:
             export = load_export(args.input)
@@ -100,10 +109,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Note: {note}")
             pkg = run_full_audit(export.rows, audit_date, args.plant, args.client_salt)
             m = pkg.metrics
-            outputs[f"{stem}_Operationalyst_Workbook.xlsx"] = pkg.workbook_bytes()
-            outputs[f"{stem}_CFO_Brief.html"] = pkg.brief_html.encode("utf-8")
-            outputs[f"{stem}_Case_Study_DRAFT.html"] = build_case_study_html(pkg, args.sector, args.region).encode("utf-8")
-            summary.update({
+            # The case study is meant to be shared, so its file name carries no client name.
+            case_name = f"Case_Study_DRAFT_{args.audit_date}_{pkg.report.raw_input_sha256[:8]}.html"
+            stock_files = {
+                f"{stem}_Operationalyst_Workbook.xlsx": pkg.workbook_bytes(),
+                f"{stem}_CFO_Brief.html": pkg.brief_html.encode("utf-8"),
+                case_name: build_case_study_html(pkg, args.sector, args.region).encode("utf-8"),
+            }
+            outputs.update(stock_files)
+            receipts[f"{stem}_summary.json"] = {
+                **base,
                 "rows": {"received": pkg.rows_in, "valid": len(pkg.items), "quarantined": len(pkg.quarantine)},
                 "inr": {k: str(paise(m[k])) for k in (
                     "total_book_value_inr", "idle_180d_non_spare_inr", "carrying_burn_22_0_inr",
@@ -111,25 +126,30 @@ def main(argv: list[str] | None = None) -> int:
                 "rawInputSha256": pkg.report.raw_input_sha256,
                 "releaseGates": pkg.gates,
                 "inputNotes": export.notes,
-            })
+                "files": list(stock_files),
+            }
         if args.payables:
             res = read_payables(read_matrix(args.payables))
-            year_end = date.fromisoformat(args.year_end) if args.year_end else None
             ppkg = run_payables_check(res.rows, audit_date, args.plant, args.client_salt, year_end, res.notes)
-            outputs[f"{stem}_43Bh_MSME_Payables.xlsx"] = ppkg.workbook_bytes()
-            outputs[f"{stem}_43Bh_Brief.html"] = ppkg.brief_html.encode("utf-8")
-            summary["msmePayables43Bh"] = payables_summary(ppkg)
+            pay_files = {
+                f"{stem}_43Bh_MSME_Payables.xlsx": ppkg.workbook_bytes(),
+                f"{stem}_43Bh_Brief.html": ppkg.brief_html.encode("utf-8"),
+            }
+            outputs.update(pay_files)
+            receipts[f"{stem}_43Bh_summary.json"] = {**base, "msmePayables43Bh": payables_summary(ppkg),
+                                                     "files": list(pay_files)}
     except ValueError as exc:
         print(f"NOT DELIVERED: {exc}", file=sys.stderr)
         return 1
 
-    summary["files"] = list(outputs)
-    outputs[f"{stem}_summary.json"] = json.dumps(summary, indent=2).encode("utf-8")
+    for name, receipt in receipts.items():
+        outputs[name] = json.dumps(receipt, indent=2).encode("utf-8")
     try:
         publish(outputs, args.out_dir)
     except OSError as exc:
         print(f"NOT DELIVERED: could not write the files ({exc}). No new file was left behind.", file=sys.stderr)
         return 1
+    summary = receipts if len(receipts) > 1 else next(iter(receipts.values()))
     print(json.dumps(summary, indent=2))
     print(f"\nDelivered to {args.out_dir}/ : review the files, then print each brief to PDF (A4).")
     return 0

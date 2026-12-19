@@ -18,7 +18,7 @@ import time
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
-from engine.deliverables import run_full_audit
+from engine.deliverables import build_case_study_html, run_full_audit
 from engine.erp_export import load_export
 from tests.backtest.generate_registers import AUDIT, generate
 
@@ -44,7 +44,10 @@ def run(work: Path) -> list[dict]:
                 got = pkg.metrics[metric].quantize(Decimal("0.01"), ROUND_HALF_UP)
                 row[key] = got == Decimal(truth[key])
             row["counts"] = len(pkg.items) == truth["valid"] and len(pkg.quarantine) == truth["quarantine"]
-            outputs = (pkg.brief_html + json.dumps([q for q in pkg.quarantine], default=str)).upper()
+            # Every stock artefact the delivery command writes: brief, case study, workbook cells.
+            cells = [str(c) for ws in pkg.workbook.worksheets for r in ws.iter_rows(values_only=True)
+                     for c in r if isinstance(c, str)]
+            outputs = "\n".join([pkg.brief_html, build_case_study_html(pkg), *cells]).upper()
             row["no_leak"] = not any(v.upper() in outputs for v in truth["vendor_names"])
             row["gates"] = pkg.gates.get("all_passed") is True
         except Exception as exc:  # noqa: BLE001 - report every failure, keep going

@@ -155,10 +155,11 @@ _PROTECTED_TOKEN = re.compile(
 def _derived_code(name: str) -> str:
     """Code for an export without a code column: a critical-spare code named
     inside the item name (e.g. 'Spindle motor SP-2210') wins, so the spares
-    shield still applies; otherwise the name itself."""
-    found = {m.group(1) for m in _PROTECTED_TOKEN.finditer(name.upper())}
-    if len(found) == 1:
-        return found.pop()
+    shield still applies (the first one when a name holds several); otherwise
+    the name itself."""
+    found = [m.group(1) for m in _PROTECTED_TOKEN.finditer(name.upper())]
+    if found:  # several codes in one name: it is still a critical spare, keyed on the first
+        return found[0]
     if len(name) <= MAX_CODE_LEN:
         return name
     digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8].upper()

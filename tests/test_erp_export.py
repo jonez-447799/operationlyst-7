@@ -104,7 +104,8 @@ def test_deliver_cli_on_tally_layout_writes_case_study(tmp_path):
     assert deliver_main(["--input", str(src), "--plant", "Demo (synthetic)", "--audit-date", "2026-12-19",
                          "--out-dir", str(out)]) == 0
     names = sorted(p.name for p in out.iterdir())
-    assert any(n.endswith("_Case_Study_DRAFT.html") for n in names)
+    case = [n for n in names if n.startswith("Case_Study_DRAFT_")]
+    assert len(case) == 1 and "Demo" not in case[0]  # shareable file name carries no client name
     assert any(n.endswith("_CFO_Brief.html") for n in names)
 
 
@@ -146,3 +147,26 @@ def test_publication_failure_leaves_no_new_files(tmp_path, capsys):
                          "--out-dir", str(out)]) == 1
     assert "NOT DELIVERED" in capsys.readouterr().err
     assert sorted(p.name for p in out.iterdir()) == ["Demo_2026-12-19_CFO_Brief.html"]
+
+
+def test_two_spare_codes_in_one_name_still_shield_the_item():
+    """CodeRabbit PR #2: a name with two protected codes must not fall back to the plain name."""
+    from engine.validation_gate import DEFAULT_PROTECTED_SPARE_SKUS
+
+    second = sorted(DEFAULT_PROTECTED_SPARE_SKUS - {"SP-2210"})[0]
+    matrix = [["Particulars", "Closing Qty", "Rate", "Last Voucher Date"],
+              [f"Spindle kit SP-2210 with {second}", "1", "1,00,000", "2024-01-01"]]
+    rows = rows_from_matrix(matrix).rows
+    assert rows[0]["sku_code"] == "SP-2210"
+    pkg = run_full_audit(rows, date(2026, 12, 19), "Demo (synthetic)")
+    assert pkg.metrics["shielded_spares_inr"] == Decimal("100000")
+    assert pkg.metrics["idle_180d_non_spare_inr"] == Decimal("0")
+
+
+def test_bad_audit_date_is_refused_cleanly(tmp_path, capsys):
+    src = tmp_path / "stock.csv"
+    src.write_text("Item Code,Item Name,Closing Qty,Rate,Last Movement Date\nB-1,Bolt,10,2.50,2025-01-01\n",
+                   encoding="utf-8")
+    assert deliver_main(["--input", str(src), "--plant", "Demo", "--audit-date", "31-12-2026",
+                         "--out-dir", str(tmp_path / "o")]) == 1
+    assert "YYYY-MM-DD" in capsys.readouterr().err
