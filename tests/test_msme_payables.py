@@ -1,0 +1,142 @@
+"""P5 year-end MSME payables check: Section 43B(h) (1961 Act) / section 37(2)(g) (2025 Act)."""
+from datetime import date
+from decimal import Decimal
+
+import pytest
+
+from engine.deliver import main as deliver_main
+from engine.msme_payables import (
+    DUE_AFTER_YEAR_END,
+    DUE_BEFORE_YEAR_END,
+    NOT_COVERED_MEDIUM,
+    NOT_COVERED_TRADER,
+    OVERDUE_NOW,
+    PAID_LATE_LATER_YEAR,
+    PAID_LATE_SAME_YEAR,
+    PAID_ON_TIME,
+    STATUS_UNKNOWN,
+    read_payables,
+    run_payables_check,
+    tax_year_end,
+)
+from engine.validation_gate import MsmePayableInvoice, compute_p5_section_43b_h_decimal
+
+AS_OF = date(2026, 12, 19)
+HEADER = ["Date", "Ref. No.", "Party's Name", "MSME Type", "Written Agreement", "Credit Days", "Bill Amount",
+          "Pending Amount", "Payment Date"]
+BILLS = [
+    ["10-11-2026", "INV-101", "Sri Lakshmi Castings", "Micro", "N", "", "1,20,000.00", "1,20,000.00", ""],
+    ["10-12-2026", "INV-102", "Hosur Precision Tools", "Small", "Y", "30", "2,50,000", "2,50,000", ""],
+    ["20-03-2027", "INV-103", "Ambattur Fasteners", "Small", "Y", "60", "80,000", "80,000", ""],
+    ["01-10-2026", "INV-104", "Chennai Steel Traders", "Micro, Trader", "N", "", "3,00,000", "3,00,000", ""],
+    ["01-09-2026", "INV-105", "Big Forge Ltd", "Medium", "N", "", "5,00,000", "0", "30-10-2026"],
+    ["01-06-2026", "INV-106", "Sri Lakshmi Castings", "Micro", "N", "", "40,000", "0", "10-06-2026"],
+    ["01-07-2026", "INV-107", "Kanchi Polymers", "Small", "N", "", "60,000", "0", "01-09-2026"],
+    ["15-02-2026", "INV-108", "Kanchi Polymers", "Small", "N", "", "70,000", "0", "20-04-2026"],
+    ["01-12-2025", "INV-109", "Oragadam Gears", "Micro", "N", "", "25,000", "25,000", ""],
+    ["20-11-2026", "INV-110", "Unknown Supplier Co", "", "N", "", "15,000", "15,000", ""],
+    ["25-11-2026", "INV-111", "", "Micro", "N", "", "9,000", "9,000", ""],
+    ["20-11-2026", "INV-112", "Velachery Springs", "Small", "Y", "", "5,000", "5,000", ""],
+]
+MATRIX = [["Demo Components (synthetic)"], ["Bills Payable"], [], HEADER, *BILLS, ["", "", "Grand Total", "", "", "", "", "", ""]]
+
+
+def _pkg():
+    res = read_payables(MATRIX)
+    return run_payables_check(res.rows, AS_OF, "Demo (synthetic)", "salt", notes=res.notes)
+
+
+def test_tax_year_end():
+    assert tax_year_end(date(2026, 12, 19)) == date(2027, 3, 31)
+    assert tax_year_end(date(2027, 3, 31)) == date(2027, 3, 31)
+    assert tax_year_end(date(2027, 4, 1)) == date(2028, 3, 31)
+
+
+def test_every_status_and_the_year_end_risk_are_exact():
+    pkg = _pkg()
+    t = pkg.totals
+    assert t[OVERDUE_NOW] == Decimal("145000")          # INV-101 + INV-109 (earlier year)
+    assert t[DUE_BEFORE_YEAR_END] == Decimal("250000")  # INV-102, due 9 Jan 2027
+    assert t[DUE_AFTER_YEAR_END] == Decimal("80000")    # INV-103, 60 agreed days capped at 45
+    assert t[PAID_LATE_LATER_YEAR] == Decimal("70000")  # INV-108
+    assert t[PAID_LATE_SAME_YEAR] == Decimal("60000")   # INV-107
+    assert t[PAID_ON_TIME] == Decimal("40000")          # INV-106
+    assert t[STATUS_UNKNOWN] == Decimal("15000")
+    assert t[NOT_COVERED_MEDIUM] == Decimal("500000")
+    assert t[NOT_COVERED_TRADER] == Decimal("300000")
+    assert pkg.at_risk_at_year_end == Decimal("370000")
+    assert pkg.carried_from_earlier_years == Decimal("25000")
+    assert pkg.gates["all_passed"] is True
+    capped = next(p for p in pkg.portions if p.invoice_no == "INV-103")
+    assert capped.due_date == date(2027, 5, 4) and "caps it at 45" in capped.note
+
+
+def test_bad_rows_are_quarantined_with_reasons():
+    reasons = {q["invoice_no"]: q["reason"] for q in _pkg().quarantine}
+    assert reasons == {
+        "INV-111": "Supplier missing",
+        "INV-112": "Written agreement but agreed credit days missing",
+    }
+
+
+def test_no_supplier_name_reaches_the_outputs():
+    pkg = _pkg()
+    cells = " ".join(str(c) for ws in pkg.workbook.worksheets for r in ws.iter_rows(values_only=True) for c in r if c)
+    for name in ("Sri Lakshmi Castings", "Hosur Precision Tools", "Kanchi Polymers", "Big Forge"):
+        assert name not in cells and name not in pkg.brief_html
+    assert "VND_" in cells
+
+
+def test_agrees_with_the_existing_p5_engine_at_year_end():
+    """At 31 March, 'disallowed' in compute_p5 equals this module's unpaid past-due + paid late after year-end,
+    for 15-day and 45-day bills accepted in the same tax year."""
+    ye = date(2027, 3, 31)
+    bills = [("01-01-2027", "N", "", "10,000", ""), ("10-03-2027", "N", "", "20,000", ""),
+             ("01-02-2027", "Y", "45", "30,000", ""), ("01-03-2027", "Y", "45", "40,000", ""),
+             ("01-01-2027", "N", "", "50,000", "20-04-2027"), ("01-03-2027", "N", "", "60,000", "05-03-2027")]
+    rows = [{"supplier": f"S{i}", "msme_type": "Micro", "invoice_no": f"B{i}", "invoice_date": d,
+             "written_agreement": wa, "agreed_days": days, "amount": amt,
+             "outstanding": "0" if paid else amt, "payment_date": paid} for i, (d, wa, days, amt, paid) in enumerate(bills)]
+    pkg = run_payables_check(rows, ye, "X", year_end=ye)
+    mine = pkg.at_risk_at_year_end + pkg.totals[PAID_LATE_LATER_YEAR]
+    invoices = [MsmePayableInvoice(invoice_id=f"B{i}", vendor_hash=f"VND_{i}", is_micro_or_small=True, written_agreement=wa == "Y",
+                                   acceptance_date=d, amount_inr=amt, payment_date=paid or None)
+                for i, (d, wa, days, amt, paid) in enumerate(bills)]
+    p5 = compute_p5_section_43b_h_decimal(invoices, fiscal_year_end=ye)
+    # 10,000 + 20,000 + 30,000 unpaid past due at 31 March, + 50,000 paid late in April.
+    assert mine == p5["disallowed_43b_h_inr"] == Decimal("110000")
+
+
+def test_missing_msme_type_column_is_refused():
+    with pytest.raises(ValueError, match="MSME type"):
+        read_payables([["Date", "Party's Name", "Bill Amount", "Pending Amount"], ["01-01-2027", "A", "1", "1"]])
+
+
+def test_deliver_cli_with_stock_and_payables(tmp_path):
+    from openpyxl import Workbook
+
+    pay = Workbook()
+    for r in MATRIX:
+        pay.active.append(r)
+    pay_path = tmp_path / "bills.xlsx"
+    pay.save(pay_path)
+    stock = tmp_path / "stock.csv"
+    stock.write_text("Item Code,Item Name,Closing Qty,Rate,Last Movement Date\nB-1,Bolt,10,2.50,2025-01-01\n",
+                     encoding="utf-8")
+    out = tmp_path / "out"
+    assert deliver_main(["--input", str(stock), "--payables", str(pay_path), "--plant", "Demo", "--audit-date",
+                         AS_OF.isoformat(), "--out-dir", str(out)]) == 0
+    names = sorted(p.name for p in out.iterdir())
+    assert "Demo_2026-12-19_43Bh_MSME_Payables.xlsx" in names and "Demo_2026-12-19_43Bh_Brief.html" in names
+    assert "Demo_2026-12-19_CFO_Brief.html" in names
+
+
+def test_deliver_writes_nothing_when_one_part_fails(tmp_path):
+    bad = tmp_path / "bills.csv"
+    bad.write_text("Date,Party's Name,Bill Amount\n01-01-2027,A,1\n", encoding="utf-8")
+    stock = tmp_path / "stock.csv"
+    stock.write_text("Item Code,Item Name,Closing Qty,Rate,Last Movement Date\nB-1,Bolt,10,2.50,2025-01-01\n",
+                     encoding="utf-8")
+    out = tmp_path / "out"
+    assert deliver_main(["--input", str(stock), "--payables", str(bad), "--plant", "Demo", "--out-dir", str(out)]) == 1
+    assert not out.exists()

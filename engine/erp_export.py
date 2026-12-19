@@ -211,3 +211,45 @@ def rows_from_matrix(matrix: list[list[str]]) -> ExportReadResult:
 
 def load_export(path: Path) -> ExportReadResult:
     return rows_from_matrix(read_matrix(path))
+
+
+def table_from_matrix(
+    matrix: list[list[str]], aliases: dict[str, tuple[str, ...]], label_fields: tuple[str, ...] = (), min_hits: int = 3
+) -> ExportReadResult:
+    """Generic reader for other exports (e.g. a bills-payable list).
+
+    Finds the header row by alias hits, renames columns to the canonical field
+    names (first matching column wins), and drops blank, total and repeated
+    header rows. Unmapped columns are left out.
+    """
+    lookup = {a: canon for canon, names in aliases.items() for a in (*names, canon)}
+    canon_of = lambda cell: lookup.get(normalize_header_key(cell))  # noqa: E731
+    scan = matrix[:HEADER_SCAN_ROWS]
+    if not scan:
+        raise ValueError("The file is empty.")
+    hits = lambda row: len({c for c in map(canon_of, row) if c})  # noqa: E731
+    best_idx = max(range(len(scan)), key=lambda i: (hits(scan[i]), -i))
+    if hits(scan[best_idx]) < min_hits:
+        raise ValueError("Could not find the column headings in the first 40 rows.")
+    cols: dict[str, int] = {}
+    for i, cell in enumerate(scan[best_idx]):
+        c = canon_of(cell)
+        if c and c not in cols:
+            cols[c] = i
+    raw_header = [h.strip() for h in scan[best_idx]]
+    rows: list[dict[str, str]] = []
+    dropped = 0
+    for values in matrix[best_idx + 1:]:
+        if not any(v.strip() for v in values):
+            continue
+        if [v.strip() for v in values[: len(raw_header)]] == raw_header:
+            continue
+        labels = {normalize_header_key(values[cols[f]]) for f in label_fields if f in cols and cols[f] < len(values)}
+        if labels & _TOTAL_LABELS:
+            dropped += 1
+            continue
+        rows.append({c: (values[i] if i < len(values) else "") for c, i in cols.items()})
+    notes = [f"Skipped {best_idx} title row(s) above the column headings."] if best_idx else []
+    if dropped:
+        notes.append(f"Dropped {dropped} total row(s).")
+    return ExportReadResult(rows=rows, header_row_number=best_idx + 1, notes=notes)
