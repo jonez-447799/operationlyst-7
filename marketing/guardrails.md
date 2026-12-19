@@ -11,10 +11,10 @@ Operationalyst has no paying clients yet. Every post must be true today.
 - 43B(h): a sum owed to a micro or small enterprise and paid after 15 days from acceptance (or the written agreed term, max 45 days) is deductible only in the tax year it is paid. For tax year 2026-27 the same rule is section 37(2)(g) of the Income-tax Act, 2025. Medium enterprises and traders are not covered. Always add: "Check your own case with your CA."
 
 ## Never
-- Invent clients, results, testimonials, quotes, logos, case studies or numbers of plants served.
+- Invent clients, results, client quotes, logos, case studies or numbers of plants served.
 - Claim savings ("save up to", "guaranteed savings"), rankings ("#1", "India's leading") or industry percentages ("most factories hold 20% dead stock").
 - Create urgency other than the real 31 March year-end.
-- Use internal test figures: OP-2026-001, 9.87 Cr, 44.62 L, 27.40 L.
+- Use the internal QA batch or its figures (AGENTS.md, section 3). check_claims.py blocks them.
 - Post anything yourself, message prospects, or sign up for anything. Agents prepare; the founder posts.
 - Use bright green. Palette: navy #0B1320, slate #CBD5E1, amber #F59E0B.
 
