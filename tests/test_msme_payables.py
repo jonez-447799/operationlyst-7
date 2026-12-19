@@ -265,6 +265,41 @@ def test_short_supplier_name_does_not_trip_on_the_redaction_marker():
     assert pkg.portions[0].invoice_no == "[***]-001" and pkg.gates["all_passed"] is True
 
 
+def test_punctuation_supplier_name_does_not_trip_on_the_redaction_marker():
+    """CodeRabbit PR #2: supplier "*" with invoice "INV*-001" must deliver, not match inside "[***]"."""
+    pkg = run_payables_check([_one(supplier="*", invoice_no="INV*-001", invoice_date="01-12-2026", amount="100",
+                                   outstanding="100")], AS_OF, "X")
+    assert pkg.portions[0].invoice_no == "INV[***]-001" and pkg.gates["all_passed"] is True
+
+
+def test_a_name_is_not_searched_for_inside_a_marker_just_written():
+    rows = [_one(supplier="ABC", invoice_no="ABC-1", invoice_date="01-12-2026", amount="100", outstanding="100"),
+            _one(supplier="*", invoice_no="9", invoice_date="01-12-2026", amount="50", outstanding="50")]
+    pkg = run_payables_check(rows, AS_OF, "X")
+    assert pkg.portions[0].invoice_no == "[***]-1" and pkg.gates["all_passed"] is True
+
+
+def test_a_long_invoice_number_is_never_cut_inside_a_marker():
+    rows = [_one(supplier="ACME", invoice_no="X" * 37 + "ACME", invoice_date="01-12-2026", amount="100",
+                 outstanding="100"),
+            _one(supplier="*", invoice_no="9", invoice_date="01-12-2026", amount="50", outstanding="50")]
+    pkg = run_payables_check(rows, AS_OF, "X")
+    assert pkg.portions[0].invoice_no == "X" * 37 and pkg.gates["all_passed"] is True
+
+
+def test_a_short_name_is_not_matched_across_two_fields():
+    """Plant "Unit A" followed by invoice "B-1" must not read as supplier "AB"."""
+    pkg = run_payables_check([_one(supplier="AB", invoice_no="B-1", invoice_date="01-12-2026", amount="100",
+                                   outstanding="100")], AS_OF, "Unit A")
+    assert pkg.gates["all_passed"] is True
+
+
+def test_a_short_name_standing_in_the_plant_label_still_blocks():
+    with pytest.raises(ValueError, match="no_supplier_names"):
+        run_payables_check([_one(supplier="AB", invoice_no="1", invoice_date="01-12-2026", amount="100",
+                                 outstanding="100")], AS_OF, "Unit A B")
+
+
 def test_a_supplier_called_total_with_a_date_is_kept():
     matrix = [["Date", "Party's Name", "MSME Type", "Bill Amount", "Pending Amount"],
               ["01-12-2026", "Total", "Micro", "100", "100"],

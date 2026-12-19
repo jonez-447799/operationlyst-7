@@ -137,6 +137,16 @@ def _name_pattern(name: str) -> re.Pattern[str]:
     return re.compile(r"\s*".join(re.escape(ch) for ch in re.sub(r"\s+", "", name)), re.IGNORECASE)
 
 
+def _clip(text: str, limit: int = 40) -> str:
+    """Shorten to `limit` characters without cutting a redaction marker in half."""
+    if len(text) <= limit:
+        return text
+    for m in re.finditer(re.escape(REDACTED), text):
+        if m.start() < limit < m.end():
+            return text[:m.start()]
+    return text[:limit]
+
+
 def _yes(raw: str) -> bool | None:
     v = raw.strip().lower()
     if v in {"y", "yes", "true", "1", "written", "agreement"}:
@@ -216,8 +226,10 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
     # Every supplier's name, longest first, is removed from every invoice number (not only
     # from that supplier's own bills), whatever its length or spacing. A short name may
     # occasionally blank part of an unrelated reference: the safe direction.
+    # One pass over each invoice number, so a name is never searched for inside a marker
+    # that an earlier name has just written.
     all_names = sorted({(r.get("supplier") or "").strip() for r in rows} - {""}, key=len, reverse=True)
-    name_patterns = [_name_pattern(nm) for nm in all_names]
+    any_name = re.compile("|".join(_name_pattern(nm).pattern for nm in all_names), re.IGNORECASE) if all_names else None
     if rows and not has_agreement_col:
         notes.append("No written-agreement column: the 15-day limit was applied to every bill.")
 
@@ -226,9 +238,9 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
         name = get("supplier")
         supplier_id = strip_vendor_identifier(name, client_salt) if name else ""
         invoice_no = strip_owasp_formula_prefix(get("invoice_no"))
-        for pattern in name_patterns:
-            invoice_no = pattern.sub(REDACTED, invoice_no)
-        invoice_no = invoice_no[:40]
+        if any_name is not None:
+            invoice_no = any_name.sub(REDACTED, invoice_no)
+        invoice_no = _clip(invoice_no)
 
         def reject(reason: str) -> None:
             quarantine.append({"row": str(n), "supplier_id": supplier_id, "invoice_no": invoice_no, "reason": reason})
@@ -456,22 +468,25 @@ def run_payables_check(rows: list[dict[str, str]], as_of: date, plant_name: str 
     # spacing. Names of 4+ characters match anywhere, even run into other letters; outside
     # invoice numbers, shorter names must stand alone so ordinary words do not trip the check.
     # Invoice numbers have had every supplier name removed, so any name of any length still
-    # found inside one is a leak.
+    # found inside one is a leak. The redaction marker is ours, not client text: each invoice
+    # number is checked piece by piece around it. Fields and pieces are joined with newlines,
+    # which a name (whitespace squeezed out) can never span, and a short name's spacing may
+    # not cross one either, so nothing is matched across two fields.
     names = {(r.get("supplier") or "").strip() for r in rows} - {""}
     invoices = [p.invoice_no for p in portions] + [q["invoice_no"] for q in quarantine]
-    rendered = [pkg.plant_name, *invoices] + [p.note for p in portions] + [p.msme_type for p in portions]
-    squeezed = "|".join(re.sub(r"\s+", "", field).upper() for field in rendered)  # one field never runs into the next
-    squeezed_invoices = "|".join(re.sub(r"\s+", "", field).upper() for field in invoices)
-    spaced = "\n".join(rendered).upper()
+    others = [pkg.plant_name] + [p.note for p in portions] + [p.msme_type for p in portions]
+    invoice_text = "\n".join(re.sub(r"\s+", "", piece).upper() for inv in invoices for piece in inv.split(REDACTED))
+    other_text = "\n".join(re.sub(r"\s+", "", field).upper() for field in others)
+    spaced_other = "\n".join(others).upper()
 
     def leaks(name: str) -> bool:
         compact = re.sub(r"\s+", "", name).upper()
-        if compact in squeezed_invoices:
+        if compact in invoice_text:
             return True
         if len(compact) >= 4:
-            return compact in squeezed
-        return re.search(r"(?<![A-Z0-9])" + _name_pattern(name).pattern + r"(?![A-Z0-9])", spaced,
-                         re.IGNORECASE) is not None
+            return compact in other_text
+        spaced = r"[^\S\n]*".join(re.escape(ch) for ch in compact)
+        return re.search(r"(?<![A-Z0-9])" + spaced + r"(?![A-Z0-9])", spaced_other) is not None
 
     leak_free = not any(leaks(n) for n in names)
     pkg.gates = {"statuses_reconcile": reconciled, "no_supplier_names": leak_free,
