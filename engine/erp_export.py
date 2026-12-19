@@ -1,0 +1,213 @@
+"""Read a real ERP stock export (Tally Prime, SAP, Busy, Excel) into row dicts.
+
+Real exports are rarely tidy tables. Tally puts the company name, report title
+and period above the column headers, splits "Closing Balance" over Quantity /
+Rate / Value (beside Opening, Inwards and Outwards columns with the same names),
+ends with a Grand Total row, and identifies stock items by name rather than by
+code. This module:
+
+* finds the real header row among the first 40 rows,
+* keeps the closing-balance Quantity / Rate when a section row sits above them,
+* drops total rows and repeated header rows,
+* uses the item name as the item code when the export has no code column
+  (Tally stock-item names are unique),
+* refuses, with a plain explanation, an export that has no last-movement date.
+
+It only reshapes text; all arithmetic stays in the Decimal engine.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+from engine.validation_gate import DEFAULT_PROTECTED_SPARE_SKUS, P1_HEADER_ALIASES, normalize_header_key
+
+_ALIASES: dict[str, str] = {alias: canon for canon, aliases in P1_HEADER_ALIASES.items() for alias in aliases}
+for _canon in P1_HEADER_ALIASES:
+    _ALIASES.setdefault(_canon, _canon)
+
+HEADER_SCAN_ROWS = 40
+MAX_CODE_LEN = 64
+_TOTAL_LABELS = {"total", "grand_total", "sub_total", "subtotal", "net_total", "closing_total"}
+_CLOSING_CHILD = {
+    "quantity": "closing_qty", "qty": "closing_qty",
+    "rate": "closing_rate",
+    "value": "closing_value", "amount": "closing_value",
+}
+_SECTION_WORDS = ("opening", "inward", "outward", "receipt", "issue", "consumption", "purchase", "sale", "closing")
+
+MISSING_DATE_HELP = (
+    "This export has no last-movement date, so idle days cannot be worked out. "
+    "Ask the client for a stock list that includes the date each item last moved "
+    "(for example 'Last Voucher Date', 'Last Issue Date', 'Last Movement Date' or SAP 'Posting Date'). "
+    "In Tally, a plain Stock Summary does not carry this date; the client's Tally partner can add it "
+    "or export it from an ageing or movement report."
+)
+
+
+@dataclass
+class ExportReadResult:
+    rows: list[dict[str, str]]
+    header_row_number: int  # 1-based, as the client sees it in Excel
+    notes: list[str] = field(default_factory=list)
+
+
+def _cell_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value).strip()
+
+
+def _decode(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    for encoding in ("utf-8-sig", "cp1252"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1")
+
+
+def read_matrix(path: Path) -> list[list[str]]:
+    """Every row of the first sheet (or the CSV) as text cells."""
+    suffix = path.suffix.lower()
+    if suffix == ".xls":
+        raise ValueError("Old .xls files are not supported: open the file in Excel and save it as .xlsx.")
+    if suffix in {".xlsx", ".xlsm"}:
+        from openpyxl import load_workbook
+
+        ws = load_workbook(path, read_only=True, data_only=True).worksheets[0]
+        return [[_cell_text(v) for v in row] for row in ws.iter_rows(values_only=True)]
+    text = _decode(path.read_bytes())
+    try:
+        dialect = csv.Sniffer().sniff(text[:8192], delimiters=",;\t|")
+    except csv.Error:
+        dialect = csv.excel
+    return [[c.strip() for c in row] for row in csv.reader(io.StringIO(text), dialect)]
+
+
+def _canon(cell: str) -> str | None:
+    return _ALIASES.get(normalize_header_key(cell))
+
+
+def _score(row: list[str]) -> int:
+    return len({c for c in map(_canon, row) if c})
+
+
+def _apply_section_row(headers: list[str], parent: list[str]) -> list[str]:
+    """Rename Quantity/Rate/Value under a 'Closing Balance' band; neutralise other bands."""
+    out = list(headers)
+    carried = ""
+    for i, child in enumerate(headers):
+        label = parent[i] if i < len(parent) else ""
+        if label:
+            carried = normalize_header_key(label)
+        key = normalize_header_key(child)
+        if key in _CLOSING_CHILD and carried and any(w in carried for w in _SECTION_WORDS):
+            out[i] = _CLOSING_CHILD[key] if "closing" in carried else f"{carried}_{key}"
+    return out
+
+
+def _apply_inline_sections(headers: list[str]) -> list[str]:
+    """'Closing Quantity' -> closing_qty; 'Opening Quantity' stays unmapped."""
+    out = list(headers)
+    for i, child in enumerate(headers):
+        key = normalize_header_key(child)
+        if key.startswith("closing_") and key[len("closing_"):] in _CLOSING_CHILD:
+            out[i] = _CLOSING_CHILD[key[len("closing_"):]]
+    return out
+
+
+_PROTECTED_TOKEN = re.compile(
+    r"(?<![A-Z0-9-])(" + "|".join(sorted((re.escape(c) for c in DEFAULT_PROTECTED_SPARE_SKUS), key=len, reverse=True)) + r")(?![A-Z0-9-])"
+)
+
+
+def _derived_code(name: str) -> str:
+    """Code for an export without a code column: a critical-spare code named
+    inside the item name (e.g. 'Spindle motor SP-2210') wins, so the spares
+    shield still applies; otherwise the name itself."""
+    found = {m.group(1) for m in _PROTECTED_TOKEN.finditer(name.upper())}
+    if len(found) == 1:
+        return found.pop()
+    if len(name) <= MAX_CODE_LEN:
+        return name
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8].upper()
+    return f"{name[:MAX_CODE_LEN - 9]}~{digest}"
+
+
+def rows_from_matrix(matrix: list[list[str]]) -> ExportReadResult:
+    if not matrix:
+        raise ValueError("The file is empty.")
+    scan = matrix[:HEADER_SCAN_ROWS]
+    best_idx = max(range(len(scan)), key=lambda i: (_score(scan[i]), -i))
+    if _score(scan[best_idx]) < 2:
+        raise ValueError(
+            "Could not find the column headings in the first 40 rows. The export needs columns for the item "
+            "(code or name), closing quantity, rate or unit cost, and the last-movement date."
+        )
+    notes: list[str] = []
+    headers = [h.strip() for h in scan[best_idx]]
+    parent = matrix[best_idx - 1] if best_idx > 0 else []
+    band_cells = [c for c in parent if c.strip()]
+    # A band row (Opening / Inwards / Outwards / Closing) has several cells, or
+    # a single "Closing Balance"; a one-cell report title is left alone.
+    if len(band_cells) >= 2 or any("closing" in normalize_header_key(c) for c in band_cells):
+        sectioned = _apply_section_row(headers, parent)
+        if sectioned != headers:
+            notes.append("Used the Closing Balance quantity and rate columns.")
+        headers = sectioned
+    headers = _apply_inline_sections(headers)
+    if best_idx:
+        notes.append(f"Skipped {best_idx} title row(s) above the column headings.")
+
+    canon_cols: dict[str, int] = {}
+    for i, h in enumerate(headers):
+        c = _canon(h)
+        if c and c not in canon_cols:
+            canon_cols[c] = i
+    if "last_movement_date" not in canon_cols:
+        raise ValueError(MISSING_DATE_HELP)
+    if "sku_code" not in canon_cols and "item_name" not in canon_cols:
+        raise ValueError("The export has no item code or item name column.")
+    name_from_code = "sku_code" not in canon_cols
+    label_cols = [canon_cols[c] for c in ("sku_code", "item_name") if c in canon_cols]
+
+    rows: list[dict[str, str]] = []
+    dropped_totals = 0
+    raw_header = [h.strip() for h in scan[best_idx]]
+    for values in matrix[best_idx + 1:]:
+        if not any(v.strip() for v in values):
+            continue
+        if [v.strip() for v in values[: len(raw_header)]] == raw_header:
+            continue  # header repeated at a page break
+        labels = {normalize_header_key(values[i]) for i in label_cols if i < len(values)}
+        if labels & _TOTAL_LABELS:
+            dropped_totals += 1
+            continue
+        rec = {h: (values[i] if i < len(values) else "") for i, h in enumerate(headers) if h}
+        if name_from_code:
+            name = values[canon_cols["item_name"]].strip() if canon_cols["item_name"] < len(values) else ""
+            rec["sku_code"] = _derived_code(name)
+        rows.append(rec)
+    if dropped_totals:
+        notes.append(f"Dropped {dropped_totals} total row(s).")
+    if name_from_code:
+        notes.append("No item-code column: used the stock-item name as the code "
+                     "(or the critical-spare code when the name contains one).")
+    return ExportReadResult(rows=rows, header_row_number=best_idx + 1, notes=notes)
+
+
+def load_export(path: Path) -> ExportReadResult:
+    return rows_from_matrix(read_matrix(path))

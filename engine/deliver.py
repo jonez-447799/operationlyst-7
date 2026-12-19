@@ -2,54 +2,36 @@
 
     python -m engine.deliver --input client_stock.csv --plant "Hosur Unit 2" --audit-date 2026-12-31
 
-Reads a Tally Prime / SAP / Busy / canonical stock export (.csv or .xlsx),
+Reads a Tally Prime / SAP / Busy / canonical stock export (.csv or .xlsx; title
+rows, Closing Balance bands and Grand Total rows are handled by engine.erp_export),
 runs the Decimal engine, and writes into --out-dir (default: deliverables/,
 which is git-ignored because it holds client data):
 
   <plant>_<date>_Operationalyst_Workbook.xlsx   8-tab statutory workbook
   <plant>_<date>_CFO_Brief.html                 2-page A4 brief (print to PDF)
   <plant>_<date>_summary.json                   headline figures and gate results
+  <plant>_<date>_Case_Study_DRAFT.html          anonymised one-page case study, to publish
+                                                only with the client's written permission
 
 Nothing is written if any G1-G8 release gate fails.
 """
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import re
 import sys
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any
 
-from engine.deliverables import ENGINE_VERSION, paise, run_full_audit
+from engine.deliverables import ENGINE_VERSION, build_case_study_html, paise, run_full_audit
+from engine.erp_export import load_export
 
 
 def read_rows(path: Path) -> list[dict[str, Any]]:
-    if path.suffix.lower() in {".xlsx", ".xlsm"}:
-        from openpyxl import load_workbook
-
-        ws = load_workbook(path, read_only=True, data_only=True).worksheets[0]
-        rows = ws.iter_rows(values_only=True)
-        headers = [str(h).strip() if h is not None else "" for h in next(rows)]
-        out = []
-        for values in rows:
-            if values is None or all(v is None or str(v).strip() == "" for v in values):
-                continue
-            rec = {}
-            for h, v in zip(headers, values):
-                if not h:
-                    continue
-                if isinstance(v, datetime):
-                    v = v.date().isoformat()
-                elif isinstance(v, date):
-                    v = v.isoformat()
-                rec[h] = "" if v is None else str(v)
-            out.append(rec)
-        return out
-    with path.open(encoding="utf-8-sig", newline="") as f:
-        return [{(k or "").strip(): v for k, v in row.items()} for row in csv.DictReader(f)]
+    """Rows of a real export, with title rows, total rows and band headers handled."""
+    return load_export(path).rows
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -59,12 +41,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--audit-date", default=date.today().isoformat(), help="Stock-as-of date, YYYY-MM-DD")
     ap.add_argument("--out-dir", type=Path, default=Path("deliverables"))
     ap.add_argument("--client-salt", default="", help="Per-client salt for supplier-name hashing")
+    ap.add_argument("--sector", default="[sector, e.g. CNC machine shop]", help="Case-study sector, as the client agrees")
+    ap.add_argument("--region", default="[region, e.g. Hosur]", help="Case-study region, as the client agrees")
     args = ap.parse_args(argv)
 
-    rows = read_rows(args.input)
+    try:
+        export = load_export(args.input)
+    except ValueError as exc:
+        print(f"NOT DELIVERED: {exc}", file=sys.stderr)
+        return 1
+    rows = export.rows
     if not rows:
         print("No rows found in the input file.", file=sys.stderr)
         return 2
+    for note in export.notes:
+        print(f"Note: {note}")
     try:
         pkg = run_full_audit(rows, date.fromisoformat(args.audit_date), args.plant, args.client_salt)
     except ValueError as exc:
@@ -77,8 +68,10 @@ def main(argv: list[str] | None = None) -> int:
     wb_path = args.out_dir / f"{stem}_Operationalyst_Workbook.xlsx"
     brief_path = args.out_dir / f"{stem}_CFO_Brief.html"
     summary_path = args.out_dir / f"{stem}_summary.json"
+    case_path = args.out_dir / f"{stem}_Case_Study_DRAFT.html"
     wb_path.write_bytes(pkg.workbook_bytes())
     brief_path.write_text(pkg.brief_html, encoding="utf-8")
+    case_path.write_text(build_case_study_html(pkg, args.sector, args.region), encoding="utf-8")
     m = pkg.metrics
     summary = {
         "engine": ENGINE_VERSION,
@@ -90,7 +83,8 @@ def main(argv: list[str] | None = None) -> int:
             "bank_dp_haircut_75_inr", "shielded_spares_inr")},
         "rawInputSha256": pkg.report.raw_input_sha256,
         "releaseGates": pkg.gates,
-        "files": [wb_path.name, brief_path.name],
+        "inputNotes": export.notes,
+        "files": [wb_path.name, brief_path.name, case_path.name],
     }
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))

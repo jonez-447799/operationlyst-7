@@ -1,0 +1,116 @@
+"""Real-export reading: Tally title rows, Closing Balance bands, total rows,
+name-only items, and the case-study draft built from a real run."""
+from datetime import date
+from decimal import Decimal
+
+import pytest
+from openpyxl import Workbook
+
+from engine.deliver import main as deliver_main
+from engine.deliverables import build_case_study_html, run_full_audit
+from engine.erp_export import MISSING_DATE_HELP, load_export, rows_from_matrix
+
+TALLY_TITLE = [
+    ["Demo Components Pvt Ltd (synthetic)"],
+    ["Stock Summary"],
+    ["1-Apr-2026 to 19-Dec-2026"],
+    [],
+    ["", "Opening Balance", "", "", "Inwards", "", "", "Outwards", "", "", "Closing Balance", "", "", ""],
+    ["Particulars", "Quantity", "Rate", "Value", "Quantity", "Rate", "Value", "Quantity", "Rate", "Value",
+     "Quantity", "Rate", "Value", "Last Voucher Date"],
+]
+ITEMS = [
+    # name, opening qty (must be ignored), closing qty, closing rate, last voucher date
+    ("Bearing 6205 ZZ", "999 Nos", "400 Nos", "120.00", date(2026, 3, 1)),
+    ("Spindle motor spare SP-2210", "9 Nos", "2 Nos", "2,40,000.00", date(2025, 1, 10)),
+    ("MS Plate 10mm", "9,999 Kgs", "2,500 Kgs", "68.00", date(2026, 11, 30)),
+    ("Coolant Concentrate 20L", "99 Nos", "40 Nos", "4,500.00", date(2025, 6, 15)),
+]
+
+
+def _tally_matrix():
+    m = [list(r) for r in TALLY_TITLE]
+    for name, opening, qty, rate, moved in ITEMS:
+        m.append([name, opening, "1", "1", "", "", "", "", "", "", qty, rate, "", moved.isoformat()])
+    m.append(["Grand Total", "", "", "", "", "", "", "", "", "", "", "", "8,78,000.00", ""])
+    return m
+
+
+def test_tally_layout_uses_closing_columns_and_drops_titles_and_totals():
+    res = rows_from_matrix(_tally_matrix())
+    assert res.header_row_number == 6
+    assert len(res.rows) == 4
+    first = res.rows[0]
+    assert first["closing_qty"] == "400 Nos" and first["closing_rate"] == "120.00"
+    assert first["sku_code"] == "Bearing 6205 ZZ"
+    # A critical-spare code inside the item name becomes the code, so the shield applies.
+    assert res.rows[1]["sku_code"] == "SP-2210"
+    assert any("Grand" in n or "total" in n for n in res.notes)
+
+
+def test_tally_layout_gives_exact_figures_through_the_engine():
+    pkg = run_full_audit(rows_from_matrix(_tally_matrix()).rows, date(2026, 12, 19), "Demo (synthetic)")
+    m = pkg.metrics
+    assert m["total_book_value_inr"] == Decimal("878000")
+    assert m["shielded_spares_inr"] == Decimal("480000")
+    assert m["idle_180d_non_spare_inr"] == Decimal("228000")  # bearing 48,000 + coolant 1,80,000
+    assert pkg.gates["all_passed"] is True
+
+
+def test_export_without_movement_date_is_refused_with_guidance():
+    matrix = [["Item Code", "Description", "Qty", "Rate"], ["A-1", "Widget", "5", "10"]]
+    with pytest.raises(ValueError) as exc:
+        rows_from_matrix(matrix)
+    assert str(exc.value) == MISSING_DATE_HELP
+
+
+def test_one_cell_title_above_headers_does_not_rename_quantity():
+    matrix = [["Inventory sales report"], ["Item Code", "Description", "Quantity", "Rate", "Last Issue Date"],
+              ["A-1", "Widget", "5", "10", "2026-01-01"]]
+    row = rows_from_matrix(matrix).rows[0]
+    assert row["Quantity"] == "5" and "sku_code" not in row
+
+
+def test_semicolon_csv_and_xlsx_read_the_same(tmp_path):
+    csv_path = tmp_path / "busy.csv"
+    csv_path.write_text("Item Code;Item Name;Closing Qty;Rate;Last Movement Date\nB-1;Bolt;10;2.50;2025-01-01\n",
+                        encoding="utf-8")
+    wb = Workbook()
+    for r in [["Busy export"], ["Item Code", "Item Name", "Closing Qty", "Rate", "Last Movement Date"],
+              ["B-1", "Bolt", "10", "2.50", "2025-01-01"]]:
+        wb.active.append(r)
+    xlsx_path = tmp_path / "busy.xlsx"
+    wb.save(xlsx_path)
+    assert load_export(csv_path).rows == load_export(xlsx_path).rows
+
+
+def test_case_study_draft_is_anonymised_and_marked_draft():
+    plant = "Very Secret Plant Name (synthetic)"
+    pkg = run_full_audit(rows_from_matrix(_tally_matrix()).rows, date(2026, 12, 19), plant)
+    page = build_case_study_html(pkg, "CNC machine shop", "Hosur")
+    assert "DRAFT" in page and "written permission" in page
+    assert plant not in page
+    assert "Bearing" not in page and "SP-2210" not in page
+    assert "₹2.28 lakh" in page  # idle stock, from the engine's own Decimal figure
+
+
+def test_deliver_cli_on_tally_layout_writes_case_study(tmp_path):
+    wb = Workbook()
+    for r in _tally_matrix():
+        wb.active.append(r)
+    src = tmp_path / "stock_summary.xlsx"
+    wb.save(src)
+    out = tmp_path / "out"
+    assert deliver_main(["--input", str(src), "--plant", "Demo (synthetic)", "--audit-date", "2026-12-19",
+                         "--out-dir", str(out)]) == 0
+    names = sorted(p.name for p in out.iterdir())
+    assert any(n.endswith("_Case_Study_DRAFT.html") for n in names)
+    assert any(n.endswith("_CFO_Brief.html") for n in names)
+
+
+def test_deliver_cli_refuses_export_without_dates(tmp_path, capsys):
+    src = tmp_path / "no_dates.csv"
+    src.write_text("Item Code,Description,Qty,Rate\nA-1,Widget,5,10\n", encoding="utf-8")
+    assert deliver_main(["--input", str(src), "--plant", "X", "--out-dir", str(tmp_path / "o")]) == 1
+    assert "NOT DELIVERED" in capsys.readouterr().err
+    assert not (tmp_path / "o").exists()

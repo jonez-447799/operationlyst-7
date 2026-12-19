@@ -81,6 +81,6 @@ def test_deliver_cli_writes_workbook_brief_and_summary_from_csv_and_xlsx(tmp_pat
         out = tmp_path / f"out_{src.suffix[1:]}"
         assert deliver_main(["--input", str(src), "--plant", "Hosur Unit 2", "--audit-date", AUDIT.isoformat(), "--out-dir", str(out)]) == 0
         files = sorted(p.name for p in out.iterdir())
-        assert files == ["Hosur_Unit_2_2026-12-19_CFO_Brief.html", "Hosur_Unit_2_2026-12-19_Operationalyst_Workbook.xlsx",
-                         "Hosur_Unit_2_2026-12-19_summary.json"]
-        assert load_workbook(out / files[1]).sheetnames == list(WORKBOOK_8_TABS)
+        assert files == ["Hosur_Unit_2_2026-12-19_CFO_Brief.html", "Hosur_Unit_2_2026-12-19_Case_Study_DRAFT.html",
+                         "Hosur_Unit_2_2026-12-19_Operationalyst_Workbook.xlsx", "Hosur_Unit_2_2026-12-19_summary.json"]
+        assert load_workbook(out / files[2]).sheetnames == list(WORKBOOK_8_TABS)
