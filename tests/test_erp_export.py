@@ -170,3 +170,68 @@ def test_bad_audit_date_is_refused_cleanly(tmp_path, capsys):
     assert deliver_main(["--input", str(src), "--plant", "Demo", "--audit-date", "31-12-2026",
                          "--out-dir", str(tmp_path / "o")]) == 1
     assert "YYYY-MM-DD" in capsys.readouterr().err
+
+
+def test_quoted_fields_after_comma_space_stay_whole(tmp_path):
+    """CodeRabbit PR #2 round 3: '..., "Bolt, washer", ...' must stay one field."""
+    path = tmp_path / "spaced.csv"
+    path.write_text('Item Code, Item Name, Closing Qty, Rate, Last Movement Date\n'
+                    'B-1, "Bolt, washer", 10, 2.50, 2025-01-01\n', encoding="utf-8")
+    row = load_export(path).rows[0]
+    assert row["Item Name"] == "Bolt, washer" and row["Last Movement Date"] == "2025-01-01"
+
+
+def test_single_quoted_semicolon_fields_stay_whole(tmp_path):
+    path = tmp_path / "single.csv"
+    path.write_text("Item Code;Item Name;Closing Qty;Rate;Last Movement Date\n"
+                    "B-1;'Bolt; washer';10;2.50;2025-01-01\nB-2;'Nut; hex';5;1.00;2025-01-01\n", encoding="utf-8")
+    assert [r["Item Name"] for r in load_export(path).rows] == ["Bolt; washer", "Nut; hex"]
+
+
+def test_ragged_semicolon_file_with_indian_amounts_finds_its_header(tmp_path):
+    """CodeRabbit PR #2 round 3: comma must not win on ragged semicolon rows full of 1,20,000.00."""
+    rows = ["B-1;Bolt;10;1,20,000.00;2025-01-01", "B-2;Nut;5;2,50,000.00", "B-3;X;5;3,50,000.00;2025-01-01;x",
+            "B-4;Y;5;4,50,000.00", "B-5;Z;5;5,50,000.00", "B-6;W;5;6,50,000.00;2025-01-01"]
+    path = tmp_path / "ragged.csv"
+    path.write_text("Demo\nStock Summary\nItem Code;Item Name;Closing Qty;Rate;Last Movement Date\n"
+                    + "\n".join(rows) + "\n", encoding="utf-8")
+    assert load_export(path).header_row_number == 3
+
+
+def test_failed_rerun_restores_the_previous_delivery(tmp_path, monkeypatch):
+    """CodeRabbit PR #2 round 3: a failure after the first move must put earlier files back."""
+    import os
+
+    import engine.deliver as deliver
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.txt").write_bytes(b"old a")
+    (out / "b.txt").write_bytes(b"old b")
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def flaky(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 4:  # set aside a, move new a, set aside b, then fail moving new b
+            raise OSError("disk full")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(deliver.os, "replace", flaky)
+    with pytest.raises(OSError):
+        deliver.publish({"a.txt": b"new a", "b.txt": b"new b", "c.txt": b"new c"}, out)
+    monkeypatch.setattr(deliver.os, "replace", real_replace)
+    assert sorted(p.name for p in out.iterdir()) == ["a.txt", "b.txt"]
+    assert (out / "a.txt").read_bytes() == b"old a" and (out / "b.txt").read_bytes() == b"old b"
+
+
+def test_case_study_name_follows_its_content(tmp_path):
+    """CodeRabbit PR #2 round 3: different sector wording must not overwrite a reviewed draft."""
+    src = tmp_path / "stock.csv"
+    src.write_text("Item Code,Item Name,Closing Qty,Rate,Last Movement Date\nB-1,Bolt,10,2.50,2025-01-01\n",
+                   encoding="utf-8")
+    out = tmp_path / "out"
+    base = ["--input", str(src), "--plant", "Demo", "--audit-date", "2026-12-19", "--out-dir", str(out)]
+    assert deliver_main([*base, "--sector", "CNC machine shop"]) == 0
+    assert deliver_main([*base, "--sector", "Forging unit"]) == 0
+    assert len([p for p in out.iterdir() if p.name.startswith("Case_Study_DRAFT_")]) == 2

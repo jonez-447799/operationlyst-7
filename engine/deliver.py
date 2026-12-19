@@ -11,7 +11,7 @@ which is git-ignored because it holds client data):
   <plant>_<date>_Operationalyst_Workbook.xlsx   8-tab statutory workbook
   <plant>_<date>_CFO_Brief.html                 2-page A4 brief (print to PDF)
   <plant>_<date>_summary.json                   stock run: headline figures and gate results
-  Case_Study_DRAFT_<date>_<input hash>.html     anonymised one-page case study (no client name,
+  Case_Study_DRAFT_<date>_<content hash>.html   anonymised one-page case study (no client name,
                                                 even in the file name), to publish only with
                                                 the client's written permission
   <plant>_<date>_43Bh_MSME_Payables.xlsx        with --payables: 43B(h) / 37(2)(g) check
@@ -23,6 +23,7 @@ Nothing is written if any G1-G8 release gate fails.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -35,7 +36,7 @@ from typing import Any
 
 from engine.deliverables import ENGINE_VERSION, build_case_study_html, paise, run_full_audit
 from engine.erp_export import load_export, read_matrix
-from engine.msme_payables import read_payables, run_payables_check
+from engine.msme_payables import PAYABLES_HEADERS, read_payables, run_payables_check
 from engine.msme_payables import summary_dict as payables_summary
 
 
@@ -47,23 +48,33 @@ def read_rows(path: Path) -> list[dict[str, Any]]:
 def publish(outputs: dict[str, bytes], out_dir: Path) -> None:
     """Write every file or none: stage them in a hidden folder, then move them in.
 
-    If a move fails part-way, the files already moved are removed again.
+    A file that already exists (an earlier delivery) is first moved aside. If any
+    move fails, the new files are removed and the earlier files are put back, so
+    a failed re-run leaves the previous delivery exactly as it was.
     """
     for name in outputs:
         if (out_dir / name).is_dir():
             raise IsADirectoryError(f"{out_dir / name} is a folder")
     out_dir.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".deliver-", dir=out_dir))
-    moved: list[Path] = []
+    previous = staging / ".previous"
+    previous.mkdir()
+    set_aside: list[str] = []
+    moved: list[str] = []
     try:
         for name, data in outputs.items():
             (staging / name).write_bytes(data)
         for name in outputs:
+            if (out_dir / name).exists():
+                os.replace(out_dir / name, previous / name)
+                set_aside.append(name)
             os.replace(staging / name, out_dir / name)
-            moved.append(out_dir / name)
+            moved.append(name)
     except OSError:
-        for target in moved:
-            target.unlink(missing_ok=True)
+        for name in moved:
+            (out_dir / name).unlink(missing_ok=True)
+        for name in set_aside:
+            os.replace(previous / name, out_dir / name)
         raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -110,11 +121,14 @@ def main(argv: list[str] | None = None) -> int:
             pkg = run_full_audit(export.rows, audit_date, args.plant, args.client_salt)
             m = pkg.metrics
             # The case study is meant to be shared, so its file name carries no client name.
-            case_name = f"Case_Study_DRAFT_{args.audit_date}_{pkg.report.raw_input_sha256[:8]}.html"
+            # It is keyed to its own content, so a re-run with other wording never replaces
+            # a draft that was already reviewed.
+            case_bytes = build_case_study_html(pkg, args.sector, args.region).encode("utf-8")
+            case_name = f"Case_Study_DRAFT_{args.audit_date}_{hashlib.sha256(case_bytes).hexdigest()[:8]}.html"
             stock_files = {
                 f"{stem}_Operationalyst_Workbook.xlsx": pkg.workbook_bytes(),
                 f"{stem}_CFO_Brief.html": pkg.brief_html.encode("utf-8"),
-                case_name: build_case_study_html(pkg, args.sector, args.region).encode("utf-8"),
+                case_name: case_bytes,
             }
             outputs.update(stock_files)
             receipts[f"{stem}_summary.json"] = {
@@ -129,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
                 "files": list(stock_files),
             }
         if args.payables:
-            res = read_payables(read_matrix(args.payables))
+            res = read_payables(read_matrix(args.payables, PAYABLES_HEADERS))
             ppkg = run_payables_check(res.rows, audit_date, args.plant, args.client_salt, year_end, res.notes)
             pay_files = {
                 f"{stem}_43Bh_MSME_Payables.xlsx": ppkg.workbook_bytes(),

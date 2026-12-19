@@ -79,8 +79,12 @@ def _decode(raw: bytes) -> str:
     return raw.decode("latin-1")
 
 
-def read_matrix(path: Path) -> list[list[str]]:
-    """Every row of the first sheet (or the CSV) as text cells."""
+def read_matrix(path: Path, known_headers: set[str] | None = None) -> list[list[str]]:
+    """Every row of the first sheet (or the CSV) as text cells.
+
+    known_headers: normalised column names expected in this kind of file; they
+    help pick the CSV delimiter. Defaults to the stock-export aliases.
+    """
     suffix = path.suffix.lower()
     if suffix == ".xls":
         raise ValueError("Old .xls files are not supported: open the file in Excel and save it as .xlsx.")
@@ -90,29 +94,46 @@ def read_matrix(path: Path) -> list[list[str]]:
         ws = load_workbook(path, read_only=True, data_only=True).worksheets[0]
         return [[_cell_text(v) for v in row] for row in ws.iter_rows(values_only=True)]
     text = _decode(path.read_bytes())
-    return [[c.strip() for c in row] for row in csv.reader(io.StringIO(text), delimiter=_delimiter(text))]
+    delimiter = _delimiter(text, known_headers if known_headers is not None else set(_ALIASES))
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter, quotechar=_quotechar(text, delimiter),
+                        skipinitialspace=True)
+    return [[c.strip() for c in row] for row in reader]
 
 
-def _delimiter(text: str) -> str:
-    """The delimiter used by the table rows, ignoring one-cell title rows above them.
+_CANDIDATES = (",", ";", "\t", "|")
 
-    csv.Sniffer fails on files that start with title rows, and a plain character
-    count is fooled by Indian amounts such as 1,20,000.00 inside a semicolon file.
-    So, over the first 50 non-empty lines, take the candidate for which the most
-    lines split (quotes respected) into the same number of cells, at least 3.
-    Comma wins a tie.
+
+def _delimiter(text: str, known_headers: set[str]) -> str:
+    """The delimiter used by the table, ignoring one-cell title rows above it.
+
+    csv.Sniffer fails on files that start with title rows, and counting is fooled
+    by Indian amounts such as 1,20,000.00 inside a semicolon file. So, over the
+    first 50 non-empty lines, score each candidate first by how many recognised
+    column names one line splits into, then by how many lines split into the
+    same number of cells (at least 3). Comma wins a full tie.
     """
     lines = [ln for ln in text.splitlines() if ln.strip()][:50]
-    best, best_score = ",", 0
-    for candidate in (",", ";", "\t", "|"):
-        counts: dict[int, int] = {}
-        for cells in csv.reader(lines, delimiter=candidate):
+    best, best_score = ",", (0, 0)
+    for candidate in _CANDIDATES:
+        widths: dict[int, int] = {}
+        header_hits = 0
+        for cells in csv.reader(lines, delimiter=candidate, skipinitialspace=True):
+            header_hits = max(header_hits, len({normalize_header_key(c) for c in cells} & known_headers))
             if len(cells) >= 3:
-                counts[len(cells)] = counts.get(len(cells), 0) + 1
-        score = max(counts.values(), default=0)
+                widths[len(cells)] = widths.get(len(cells), 0) + 1
+        score = (header_hits, max(widths.values(), default=0))
         if score > best_score:
             best, best_score = candidate, score
     return best
+
+
+def _quotechar(text: str, delimiter: str) -> str:
+    """The quote character of the table rows (\" unless the rows use ')."""
+    table = "\n".join([ln for ln in text.splitlines() if ln.count(delimiter) >= 2][:50])
+    try:
+        return csv.Sniffer().sniff(table, delimiters=delimiter).quotechar or '"'
+    except csv.Error:
+        return '"'
 
 
 def _canon(cell: str) -> str | None:

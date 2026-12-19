@@ -221,3 +221,24 @@ def test_brief_lists_at_most_eight_due_bills():
     pkg = run_payables_check(rows, AS_OF, "X")
     assert pkg.brief_html.count("<td>Z-") == 8
     assert "+ 12 more bills" in pkg.brief_html
+
+
+def test_supplier_name_in_the_plant_label_blocks_delivery():
+    """CodeRabbit PR #2 round 3: the plant label is rendered, so it is checked too."""
+    with pytest.raises(ValueError, match="release check failed"):
+        run_payables_check([_one(supplier="Acme Castings", invoice_date="01-12-2026", amount="100",
+                                 outstanding="100")], AS_OF, "Acme Castings unit (synthetic)")
+
+
+def test_spacing_variants_of_a_supplier_name_are_redacted():
+    pkg = run_payables_check([_one(supplier="Acme Castings", invoice_no="ACME  CASTINGS/77",
+                                   invoice_date="01-12-2026", amount="100", outstanding="100")], AS_OF, "X")
+    assert pkg.portions[0].invoice_no == "[supplier]/77"
+
+
+def test_raw_msme_text_is_never_rendered():
+    pkg = run_payables_check([_one(supplier="Supplier Q", msme_type="Micro - Supplier Q Udyam UDYAM-XX-00-1",
+                                   invoice_date="01-12-2026", amount="100", outstanding="100")], AS_OF, "X")
+    assert pkg.portions[0].msme_type == "Micro"
+    cells = " ".join(str(c) for ws in pkg.workbook.worksheets for r in ws.iter_rows(values_only=True) for c in r if c)
+    assert "UDYAM-XX" not in cells

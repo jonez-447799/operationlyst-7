@@ -42,7 +42,7 @@ NO_AGREEMENT_DAYS = 15
 BRIEF_DUE_ROWS = 8  # keeps the brief on one A4 page; the workbook lists every bill
 MAX_AGREED_DAYS = 45
 
-PAYABLES_ALIASES: dict[str, tuple[str, ...]] = {
+PAYABLES_ALIASES: dict[str, tuple[str, ...]] = {  # noqa: RUF012
     "supplier": ("supplier_name", "vendor_name", "party_name", "party_s_name", "party", "supplier", "vendor",
                  "creditor", "creditor_name", "ledger_name", "name_of_supplier"),
     "msme_type": ("msme_type", "msme_category", "msme_status", "msme_classification", "enterprise_type",
@@ -64,6 +64,8 @@ PAYABLES_ALIASES: dict[str, tuple[str, ...]] = {
     "agreed_days": ("agreed_credit_days", "credit_days", "credit_period", "agreed_days", "payment_terms_days",
                     "terms_days", "credit_period_days"),
 }
+
+PAYABLES_HEADERS = {a for canon, names in PAYABLES_ALIASES.items() for a in (*names, canon)}
 
 # Status labels, in the order the workbook and brief list them.
 PAID_ON_TIME = "Paid on time"
@@ -112,6 +114,26 @@ def _scope(raw: str) -> str | None:
     if v in {"no", "none", "n", "non msme", "non-msme", "not msme", "not registered", "na", "n/a", "-"}:
         return NOT_COVERED_NON_MSME
     return STATUS_UNKNOWN
+
+
+def _msme_label(raw: str) -> str:
+    """The MSME type as shown in the outputs: a fixed label, never the client's raw text."""
+    v = raw.strip().lower()
+    scope = _scope(raw)
+    if scope == NOT_COVERED_TRADER:
+        return "Trader"
+    if scope == NOT_COVERED_MEDIUM:
+        return "Medium"
+    if scope == NOT_COVERED_NON_MSME:
+        return "Not MSME"
+    if scope is None:
+        return "Micro" if "micro" in v else "Small"
+    return "Not given" if not v else "Unclear"
+
+
+def _name_pattern(name: str) -> re.Pattern[str]:
+    """A supplier name, matched case-insensitively with any spacing between its words."""
+    return re.compile(r"\s*".join(re.escape(ch) for ch in re.sub(r"\s+", "", name)), re.IGNORECASE)
 
 
 def _yes(raw: str) -> bool | None:
@@ -199,7 +221,7 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
         supplier_id = strip_vendor_identifier(name, client_salt) if name else ""
         invoice_no = strip_owasp_formula_prefix(get("invoice_no"))
         if name:
-            invoice_no = re.sub(re.escape(name), "[supplier]", invoice_no, flags=re.IGNORECASE)
+            invoice_no = _name_pattern(name).sub("[supplier]", invoice_no)
         invoice_no = invoice_no[:40]
 
         def reject(reason: str) -> None:
@@ -271,7 +293,7 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
                 note = f"Agreed {days_raw} days; the law caps it at {MAX_AGREED_DAYS}."
         due = base + timedelta(days=limit) if scope is None else None
         source_total += amount
-        common = dict(supplier_id=supplier_id, invoice_no=invoice_no, msme_type=msme_raw or "(not given)",
+        common = dict(supplier_id=supplier_id, invoice_no=invoice_no, msme_type=_msme_label(msme_raw),
                       base_date=base, due_date=due)
 
         if paid_amount > 0:
@@ -423,13 +445,24 @@ def run_payables_check(rows: list[dict[str, str]], as_of: date, plant_name: str 
     # Release checks: the statuses reconcile to the paisa, and no supplier name reaches the outputs.
     # The statuses add up, and the portions add up to the accepted bills as supplied.
     reconciled = sum((totals[s] for s in STATUSES), Decimal(0)) == totals["all"] == source_total
-    # Every client-supplied string that is rendered (invoice numbers, MSME type, notes) is checked
-    # for every supplier name, however short; the fixed report wording is not client data.
-    names = {(r.get("supplier") or "").strip().upper() for r in rows} - {""}
-    rendered = [p.invoice_no for p in portions] + [p.msme_type for p in portions] + [p.note for p in portions]
-    rendered += [q["invoice_no"] for q in quarantine]
-    blob = "\n".join(rendered).upper()
-    leak_free = not any(re.search(r"(?<![A-Z0-9])" + re.escape(n) + r"(?![A-Z0-9])", blob) for n in names)
+    # Every client-supplied string that is rendered (plant label, invoice numbers, notes; MSME
+    # types are shown as fixed labels) is checked for every supplier name, ignoring case and
+    # spacing. Names of 4+ characters match anywhere, even run into other letters; shorter
+    # names must stand alone, so "3M" is caught but the letters of ordinary words are not.
+    names = {(r.get("supplier") or "").strip() for r in rows} - {""}
+    rendered = [pkg.plant_name] + [p.invoice_no for p in portions] + [p.note for p in portions]
+    rendered += [p.msme_type for p in portions] + [q["invoice_no"] for q in quarantine]
+    squeezed = "|".join(re.sub(r"\s+", "", field).upper() for field in rendered)  # one field never runs into the next
+    spaced = "\n".join(rendered).upper()
+
+    def leaks(name: str) -> bool:
+        compact = re.sub(r"\s+", "", name).upper()
+        if len(compact) >= 4:
+            return compact in squeezed
+        return re.search(r"(?<![A-Z0-9])" + _name_pattern(name).pattern + r"(?![A-Z0-9])", spaced,
+                         re.IGNORECASE) is not None
+
+    leak_free = not any(leaks(n) for n in names)
     pkg.gates = {"statuses_reconcile": reconciled, "no_supplier_names": leak_free,
                  "all_passed": reconciled and leak_free}
     if not pkg.gates["all_passed"]:
