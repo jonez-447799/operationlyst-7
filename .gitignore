@@ -10,3 +10,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .hypothesis/
+
+# Client audit deliverables (contain client data; never commit)
+deliverables/
