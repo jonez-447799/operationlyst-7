@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -37,6 +40,31 @@ from engine.msme_payables import summary_dict as payables_summary
 def read_rows(path: Path) -> list[dict[str, Any]]:
     """Rows of a real export, with title rows, total rows and band headers handled."""
     return load_export(path).rows
+
+
+def publish(outputs: dict[str, bytes], out_dir: Path) -> None:
+    """Write every file or none: stage them in a hidden folder, then move them in.
+
+    If a move fails part-way, the files already moved are removed again.
+    """
+    for name in outputs:
+        if (out_dir / name).is_dir():
+            raise IsADirectoryError(f"{out_dir / name} is a folder")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".deliver-", dir=out_dir))
+    moved: list[Path] = []
+    try:
+        for name, data in outputs.items():
+            (staging / name).write_bytes(data)
+        for name in outputs:
+            os.replace(staging / name, out_dir / name)
+            moved.append(out_dir / name)
+    except OSError:
+        for target in moved:
+            target.unlink(missing_ok=True)
+        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -95,11 +123,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"NOT DELIVERED: {exc}", file=sys.stderr)
         return 1
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    for name, data in outputs.items():
-        (args.out_dir / name).write_bytes(data)
     summary["files"] = list(outputs)
-    (args.out_dir / f"{stem}_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    outputs[f"{stem}_summary.json"] = json.dumps(summary, indent=2).encode("utf-8")
+    try:
+        publish(outputs, args.out_dir)
+    except OSError as exc:
+        print(f"NOT DELIVERED: could not write the files ({exc}). No new file was left behind.", file=sys.stderr)
+        return 1
     print(json.dumps(summary, indent=2))
     print(f"\nDelivered to {args.out_dir}/ : review the files, then print each brief to PDF (A4).")
     return 0

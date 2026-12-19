@@ -90,11 +90,29 @@ def read_matrix(path: Path) -> list[list[str]]:
         ws = load_workbook(path, read_only=True, data_only=True).worksheets[0]
         return [[_cell_text(v) for v in row] for row in ws.iter_rows(values_only=True)]
     text = _decode(path.read_bytes())
-    try:
-        dialect = csv.Sniffer().sniff(text[:8192], delimiters=",;\t|")
-    except csv.Error:
-        dialect = csv.excel
-    return [[c.strip() for c in row] for row in csv.reader(io.StringIO(text), dialect)]
+    return [[c.strip() for c in row] for row in csv.reader(io.StringIO(text), delimiter=_delimiter(text))]
+
+
+def _delimiter(text: str) -> str:
+    """The delimiter used by the table rows, ignoring one-cell title rows above them.
+
+    csv.Sniffer fails on files that start with title rows, and a plain character
+    count is fooled by Indian amounts such as 1,20,000.00 inside a semicolon file.
+    So, over the first 50 non-empty lines, take the candidate for which the most
+    lines split (quotes respected) into the same number of cells, at least 3.
+    Comma wins a tie.
+    """
+    lines = [ln for ln in text.splitlines() if ln.strip()][:50]
+    best, best_score = ",", 0
+    for candidate in (",", ";", "\t", "|"):
+        counts: dict[int, int] = {}
+        for cells in csv.reader(lines, delimiter=candidate):
+            if len(cells) >= 3:
+                counts[len(cells)] = counts.get(len(cells), 0) + 1
+        score = max(counts.values(), default=0)
+        if score > best_score:
+            best, best_score = candidate, score
+    return best
 
 
 def _canon(cell: str) -> str | None:
@@ -181,7 +199,8 @@ def rows_from_matrix(matrix: list[list[str]]) -> ExportReadResult:
         raise ValueError(MISSING_DATE_HELP)
     if "sku_code" not in canon_cols and "item_name" not in canon_cols:
         raise ValueError("The export has no item code or item name column.")
-    name_from_code = "sku_code" not in canon_cols
+    code_from_name = "sku_code" not in canon_cols
+    name_from_code = "item_name" not in canon_cols
     label_cols = [canon_cols[c] for c in ("sku_code", "item_name") if c in canon_cols]
 
     rows: list[dict[str, str]] = []
@@ -197,13 +216,17 @@ def rows_from_matrix(matrix: list[list[str]]) -> ExportReadResult:
             dropped_totals += 1
             continue
         rec = {h: (values[i] if i < len(values) else "") for i, h in enumerate(headers) if h}
-        if name_from_code:
+        if code_from_name:
             name = values[canon_cols["item_name"]].strip() if canon_cols["item_name"] < len(values) else ""
             rec["sku_code"] = _derived_code(name)
+        if name_from_code:
+            rec["item_name"] = values[canon_cols["sku_code"]].strip() if canon_cols["sku_code"] < len(values) else ""
         rows.append(rec)
     if dropped_totals:
         notes.append(f"Dropped {dropped_totals} total row(s).")
     if name_from_code:
+        notes.append("No item-name column: used the item code as the description.")
+    if code_from_name:
         notes.append("No item-code column: used the stock-item name as the code "
                      "(or the critical-spare code when the name contains one).")
     return ExportReadResult(rows=rows, header_row_number=best_idx + 1, notes=notes)

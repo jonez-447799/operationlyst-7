@@ -114,3 +114,35 @@ def test_deliver_cli_refuses_export_without_dates(tmp_path, capsys):
     assert deliver_main(["--input", str(src), "--plant", "X", "--out-dir", str(tmp_path / "o")]) == 1
     assert "NOT DELIVERED" in capsys.readouterr().err
     assert not (tmp_path / "o").exists()
+
+
+def test_semicolon_csv_with_title_rows_and_indian_amounts(tmp_path):
+    """CodeRabbit PR #2: csv.Sniffer failed when one-cell title rows came first."""
+    path = tmp_path / "titled.csv"
+    path.write_text("Demo Components\nStock Summary\nItem Code;Item Name;Closing Qty;Rate;Last Movement Date\n"
+                    "B-1;Bolt;10;1,20,000.00;2025-01-01\nB-2;Nut;5;2,50,000.00;2025-01-01\n", encoding="utf-8")
+    res = load_export(path)
+    assert res.header_row_number == 3
+    assert [r["Rate"] for r in res.rows] == ["1,20,000.00", "2,50,000.00"]
+
+
+def test_code_only_export_gets_a_description_and_runs():
+    """CodeRabbit PR #2: an export with a code but no name column must still pass R1."""
+    matrix = [["Item Code", "Qty", "Rate", "Last Movement Date"], ["B-1", "10", "2.50", "2025-01-01"]]
+    res = rows_from_matrix(matrix)
+    assert res.rows[0]["item_name"] == "B-1"
+    pkg = run_full_audit(res.rows, date(2026, 12, 19), "Demo (synthetic)")
+    assert pkg.metrics["total_book_value_inr"] == Decimal("25.00")
+
+
+def test_publication_failure_leaves_no_new_files(tmp_path, capsys):
+    """CodeRabbit PR #2: a write failure part-way must not leave a partial delivery."""
+    src = tmp_path / "stock.csv"
+    src.write_text("Item Code,Item Name,Closing Qty,Rate,Last Movement Date\nB-1,Bolt,10,2.50,2025-01-01\n",
+                   encoding="utf-8")
+    out = tmp_path / "out"
+    (out / "Demo_2026-12-19_CFO_Brief.html").mkdir(parents=True)  # a folder where a file must go
+    assert deliver_main(["--input", str(src), "--plant", "Demo", "--audit-date", "2026-12-19",
+                         "--out-dir", str(out)]) == 1
+    assert "NOT DELIVERED" in capsys.readouterr().err
+    assert sorted(p.name for p in out.iterdir()) == ["Demo_2026-12-19_CFO_Brief.html"]

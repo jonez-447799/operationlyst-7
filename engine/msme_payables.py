@@ -159,10 +159,15 @@ class PayablesPackage:
 
     @property
     def at_risk_at_year_end(self) -> Decimal:
-        """Unpaid micro/small amounts for this tax year that will be past due at year-end."""
+        """Unpaid micro/small amounts of this tax year whose due date falls on or before year-end.
+
+        Judged on the due date, not on today's status. A bill due on 31 March is
+        included: if it is still unpaid when 31 March ends, any payment is late
+        and its deduction moves to the year of payment.
+        """
         return sum(
             (p.amount for p in self.portions
-             if not p.paid and p.status in (OVERDUE_NOW, DUE_BEFORE_YEAR_END)
+             if not p.paid and p.due_date is not None and p.due_date <= self.year_end
              and tax_year_end(p.base_date) == self.year_end),
             Decimal(0),
         )
@@ -190,7 +195,10 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
         get = lambda k: (r.get(k) or "").strip()  # noqa: E731
         name = get("supplier")
         supplier_id = strip_vendor_identifier(name, client_salt) if name else ""
-        invoice_no = strip_owasp_formula_prefix(get("invoice_no"))[:40]
+        invoice_no = strip_owasp_formula_prefix(get("invoice_no"))
+        if name:
+            invoice_no = re.sub(re.escape(name), "[supplier]", invoice_no, flags=re.IGNORECASE)
+        invoice_no = invoice_no[:40]
 
         def reject(reason: str) -> None:
             quarantine.append({"row": str(n), "supplier_id": supplier_id, "invoice_no": invoice_no, "reason": reason})
@@ -198,10 +206,16 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
         if not name:
             reject("Supplier missing")
             continue
-        base = parse_indian_erp_date(get("acceptance_date")) or parse_indian_erp_date(get("invoice_date"))
-        if base is None:
-            reject("Invoice or acceptance date missing or unreadable")
-            continue
+        if get("acceptance_date"):
+            base = parse_indian_erp_date(get("acceptance_date"))
+            if base is None:
+                reject("Acceptance date unreadable")
+                continue
+        else:
+            base = parse_indian_erp_date(get("invoice_date"))
+            if base is None:
+                reject("Invoice date missing or unreadable")
+                continue
         try:
             amount = parse_strict_decimal(get("amount")) if get("amount") else None
             outstanding = parse_strict_decimal(get("outstanding")) if get("outstanding") else None
@@ -219,16 +233,19 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
         if get("payment_date") and payment_date is None:
             reject("Payment date unreadable")
             continue
-        if amount is None:
-            amount = outstanding
+        if amount is None:  # pending-amount export: the bill is what is paid plus what is pending
+            amount = outstanding + (paid_amount or Decimal(0))
         if outstanding is None:
             if paid_amount is None:
                 paid_amount = amount if payment_date else Decimal(0)
             outstanding = amount - paid_amount
-        paid_amount = amount - outstanding
-        if outstanding < 0:
-            reject("Paid more than the bill amount: review by hand")
+        if not Decimal(0) <= outstanding <= amount:
+            reject("Pending amount is more than the bill amount: review by hand")
             continue
+        if paid_amount is not None and paid_amount + outstanding != amount:
+            reject("Paid and pending amounts do not add up to the bill amount: review by hand")
+            continue
+        paid_amount = amount - outstanding
         if paid_amount > 0 and payment_date is None:
             reject("Part or all paid, but no payment date")
             continue
@@ -397,12 +414,13 @@ def run_payables_check(rows: list[dict[str, str]], as_of: date, plant_name: str 
 
     # Release checks: the statuses reconcile to the paisa, and no supplier name reaches the outputs.
     reconciled = sum((totals[s] for s in STATUSES), Decimal(0)) == totals["all"]
-    names = {(r.get("supplier") or "").strip() for r in rows}
-    names = {n for n in names if len(n) >= 3}
-    texts = [pkg.brief_html] + [str(c) for ws in pkg.workbook.worksheets for row in ws.iter_rows(values_only=True)
-                                for c in row if isinstance(c, str)]
-    blob = "\n".join(texts).upper()
-    leak_free = not any(re.search(r"(?<![A-Z0-9])" + re.escape(n.upper()) + r"(?![A-Z0-9])", blob) for n in names)
+    # Every client-supplied string that is rendered (invoice numbers, MSME type, notes) is checked
+    # for every supplier name, however short; the fixed report wording is not client data.
+    names = {(r.get("supplier") or "").strip().upper() for r in rows} - {""}
+    rendered = [p.invoice_no for p in portions] + [p.msme_type for p in portions] + [p.note for p in portions]
+    rendered += [q["invoice_no"] for q in quarantine]
+    blob = "\n".join(rendered).upper()
+    leak_free = not any(re.search(r"(?<![A-Z0-9])" + re.escape(n) + r"(?![A-Z0-9])", blob) for n in names)
     pkg.gates = {"statuses_reconcile": reconciled, "no_supplier_names": leak_free,
                  "all_passed": reconciled and leak_free}
     if not pkg.gates["all_passed"]:

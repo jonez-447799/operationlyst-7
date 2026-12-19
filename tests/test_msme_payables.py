@@ -140,3 +140,52 @@ def test_deliver_writes_nothing_when_one_part_fails(tmp_path):
     out = tmp_path / "out"
     assert deliver_main(["--input", str(stock), "--payables", str(bad), "--plant", "Demo", "--out-dir", str(out)]) == 1
     assert not out.exists()
+
+
+def _one(**fields):
+    base = {"supplier": "Supplier K", "msme_type": "Micro", "invoice_no": "K-1", "written_agreement": "N"}
+    return {**base, **fields}
+
+
+def test_year_end_exposure_uses_the_due_date():
+    """CodeRabbit PR #2: exposure is judged on the due date, not on today's status."""
+    ye = date(2027, 3, 31)
+    # Due exactly 31 March: still unpaid when the year closes means paid late, so it counts.
+    due_on_ye = run_payables_check([_one(invoice_date="16-03-2027", amount="100", outstanding="100")],
+                                   date(2027, 3, 20), "X", year_end=ye)
+    assert due_on_ye.at_risk_at_year_end == Decimal("100")
+    # Due 4 May (after year-end), viewed in June: overdue now, but not a year-end exposure.
+    after_ye = run_payables_check([_one(invoice_date="20-03-2027", written_agreement="Y", agreed_days="45",
+                                        amount="100", outstanding="100")], date(2027, 6, 1), "X", year_end=ye)
+    assert after_ye.totals[OVERDUE_NOW] == Decimal("100")
+    assert after_ye.at_risk_at_year_end == Decimal("0")
+
+
+def test_unreadable_acceptance_date_is_quarantined_not_replaced():
+    pkg = run_payables_check([_one(acceptance_date="31-02-2026", invoice_date="01-12-2026", amount="100",
+                                   outstanding="100")], AS_OF, "X")
+    assert [q["reason"] for q in pkg.quarantine] == ["Acceptance date unreadable"]
+
+
+def test_pending_export_with_paid_amount_rebuilds_the_bill():
+    pkg = run_payables_check([_one(invoice_date="01-12-2026", paid_amount="60", outstanding="40",
+                                   payment_date="10-12-2026")], AS_OF, "X")
+    assert pkg.totals["all"] == Decimal("100")
+    assert pkg.totals[PAID_ON_TIME] == Decimal("60")
+
+
+def test_impossible_amounts_are_quarantined():
+    rows = [_one(invoice_no="K-1", invoice_date="01-12-2026", amount="100", outstanding="150"),
+            _one(invoice_no="K-2", invoice_date="01-12-2026", amount="100", outstanding="40", paid_amount="50",
+                 payment_date="05-12-2026")]
+    reasons = {q["invoice_no"]: q["reason"] for q in run_payables_check(rows, AS_OF, "X").quarantine}
+    assert reasons == {"K-1": "Pending amount is more than the bill amount: review by hand",
+                       "K-2": "Paid and pending amounts do not add up to the bill amount: review by hand"}
+
+
+def test_short_supplier_name_inside_an_invoice_number_is_redacted():
+    pkg = run_payables_check([_one(supplier="3M", invoice_no="3M-001", invoice_date="01-12-2026", amount="100",
+                                   outstanding="100")], AS_OF, "X")
+    assert pkg.portions[0].invoice_no == "[supplier]-001"
+    cells = " ".join(str(c) for ws in pkg.workbook.worksheets for r in ws.iter_rows(values_only=True) for c in r if c)
+    assert "3M" not in cells and "3M" not in pkg.brief_html
