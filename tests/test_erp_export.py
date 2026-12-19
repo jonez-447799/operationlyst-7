@@ -259,6 +259,24 @@ def test_literal_apostrophes_do_not_change_the_quote_character(tmp_path):
     assert rows[1]["Last Movement Date"] == "2025-01-01"
 
 
+def test_a_fully_single_quoted_export_is_read_on_a_tie(tmp_path):
+    """CodeRabbit PR #2: both quote readings split this file equally; the quoted numbers decide."""
+    path = tmp_path / "single.csv"
+    path.write_text("Item Code;Item Name;Closing Qty;Rate;Last Movement Date\n"
+                    "'B-1';'Bolt';'10';'2.50';'2025-01-01'\n", encoding="utf-8")
+    rows = load_export(path).rows
+    assert rows[0]["Item Code"] == "B-1" and rows[0]["closing_qty"] == "10" and rows[0]["Rate"] == "2.50"
+    assert rows[0]["Last Movement Date"] == "2025-01-01"
+
+
+def test_a_literal_apostrophe_name_stays_data_on_a_tie(tmp_path):
+    path = tmp_path / "names.csv"
+    path.write_text("Item Code,Item Name,Closing Qty,Rate,Last Movement Date\n"
+                    "B-1,'Bolt',10,2.50,2025-01-01\nB-2,Nut,5,1.00,2025-01-01\n", encoding="utf-8")
+    rows = load_export(path).rows
+    assert [r["Item Name"] for r in rows] == ["'Bolt'", "Nut"]
+
+
 def test_an_item_named_total_with_a_date_is_kept():
     """CodeRabbit PR #2: only a subtotal-shaped row (total label, no movement date) is dropped."""
     matrix = [["Item Code", "Item Name", "Closing Qty", "Rate", "Last Movement Date"],
