@@ -329,7 +329,7 @@ th{{background:#0F172A;color:#F8FAFC}}.r{{text-align:right}}.page{{page-break-af
 <div class="foot">Full line-level detail: 8-tab workbook (02_Idle_180d_Hitlist).</div></div>
 <div><h1>Method, safeguards &amp; next steps</h1><div class="sub">page 2 of 2</div>
 <h2>3. How the figures were produced</h2><ul>
-<li>{pkg.rows_in} rows received; {len(pkg.items)} valid; {len(pkg.quarantine)} quarantined with reasons listed in 08_Audit_Trail; {pkg.duplicates_merged} exact duplicate rows counted once.</li>
+<li>{pkg.rows_in} rows received; {len(pkg.items)} valid; {len(pkg.quarantine)} quarantined with reasons listed in 08_Audit_Trail; {pkg.duplicates_merged} exact duplicate rows merged.</li>
 <li>Exact fixed-point Decimal arithmetic; total book value reconciles to the ledger to the paisa.</li>
 <li>Dead stock = more than 180 days since last movement. Carrying cost 22% = 11.5% interest + 4.5% space + 2.5% insurance + 3.5% scrap/damage.</li>
 <li>Supplier names were removed before processing{(' (' + esc(', '.join(pkg.stripped_pii_columns)) + ')') if pkg.stripped_pii_columns else ''}.</li></ul>
