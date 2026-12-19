@@ -133,23 +133,35 @@ def _delimiter(text: str, known_headers: set[str]) -> str:
     return best
 
 
+# A number or date wrapped in apostrophes: 'B-1' is not matched, '10', '2.50', '01-04-2025',
+# '1,23,456.78' and '01-Apr-2025' are.
+_SINGLE_QUOTED_VALUE = re.compile(r"^'(-?[\d.,/: -]+|\d{1,2}[-/ ][A-Za-z]{3}[-/ ]\d{2,4})'$")
+
+
 def _quotechar(text: str, delimiter: str) -> str:
     """The quote character that splits the table rows most consistently.
 
     Each candidate (\" first, then ') is tried on the table rows; the one giving
-    the most rows of the most common width wins, \" on a tie. So literal
-    apostrophes stay data, and genuinely single-quoted exports still work.
+    the most rows of the most common width wins. On a tie, numbers or dates left
+    wrapped in apostrophes by the \" reading show a single-quoted export (a number
+    is never written with literal apostrophes); otherwise \" wins. So literal
+    apostrophes in names stay data, and genuinely single-quoted exports still work.
     """
     table = [ln for ln in text.splitlines() if ln.count(delimiter) >= 2][:50]
-    best, best_score = '"', -1
+    scores: dict[str, int] = {}
     for quote in ('"', "'"):
         widths: dict[int, int] = {}
         for cells in csv.reader(table, delimiter=delimiter, quotechar=quote, skipinitialspace=True):
             widths[len(cells)] = widths.get(len(cells), 0) + 1
-        score = max(widths.values(), default=0)
-        if score > best_score:
-            best, best_score = quote, score
-    return best
+        scores[quote] = max(widths.values(), default=0)
+    if scores["'"] > scores['"']:
+        return "'"
+    if scores["'"] == scores['"']:
+        cells = (c.strip() for row in csv.reader(table, delimiter=delimiter, quotechar='"', skipinitialspace=True)
+                 for c in row)
+        if any(_SINGLE_QUOTED_VALUE.match(c) for c in cells):
+            return "'"
+    return '"'
 
 
 def _canon(cell: str) -> str | None:
