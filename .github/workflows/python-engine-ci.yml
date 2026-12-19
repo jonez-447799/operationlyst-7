@@ -24,7 +24,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install pytest polars pydantic hypothesis openpyxl jsonschema
+        pip install pytest polars pydantic hypothesis openpyxl jsonschema pillow
 
     - name: Run deterministic engine & 250-ledger Hypothesis tests
       run: |
