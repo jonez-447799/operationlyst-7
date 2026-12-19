@@ -45,6 +45,17 @@ def read_rows(path: Path) -> list[dict[str, Any]]:
     return load_export(path).rows
 
 
+class PublishRollbackError(OSError):
+    """Publishing failed and the earlier files could not all be put back.
+
+    They are kept, untouched, in ``recovery_dir``.
+    """
+
+    def __init__(self, recovery_dir: Path, names: list[str]):
+        super().__init__(f"could not restore {', '.join(sorted(names))}; the earlier files are kept in {recovery_dir}")
+        self.recovery_dir = recovery_dir
+
+
 def publish(outputs: dict[str, bytes], out_dir: Path) -> None:
     """Write every file or none: stage them in a hidden folder, then move them in.
 
@@ -61,6 +72,7 @@ def publish(outputs: dict[str, bytes], out_dir: Path) -> None:
     previous.mkdir()
     set_aside: list[str] = []
     moved: list[str] = []
+    keep_staging = False
     try:
         for name, data in outputs.items():
             (staging / name).write_bytes(data)
@@ -70,14 +82,25 @@ def publish(outputs: dict[str, bytes], out_dir: Path) -> None:
                 set_aside.append(name)
             os.replace(staging / name, out_dir / name)
             moved.append(name)
-    except OSError:
+    except OSError as exc:
+        stranded: list[str] = []
         for name in moved:
-            (out_dir / name).unlink(missing_ok=True)
+            try:
+                (out_dir / name).unlink(missing_ok=True)
+            except OSError:
+                stranded.append(name)
         for name in set_aside:
-            os.replace(previous / name, out_dir / name)
+            try:
+                os.replace(previous / name, out_dir / name)
+            except OSError:
+                stranded.append(name)
+        if stranded:
+            keep_staging = True  # the earlier files are still in `previous`: never delete them
+            raise PublishRollbackError(previous, stranded) from exc
         raise
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        if not keep_staging:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -160,8 +183,13 @@ def main(argv: list[str] | None = None) -> int:
         outputs[name] = json.dumps(receipt, indent=2).encode("utf-8")
     try:
         publish(outputs, args.out_dir)
+    except PublishRollbackError as exc:
+        print(f"NOT DELIVERED and NOT FULLY ROLLED BACK: {exc}. Copy them back by hand before re-running.",
+              file=sys.stderr)
+        return 1
     except OSError as exc:
-        print(f"NOT DELIVERED: could not write the files ({exc}). No new file was left behind.", file=sys.stderr)
+        print(f"NOT DELIVERED: could not write the files ({exc}). The previous files were left as they were.",
+              file=sys.stderr)
         return 1
     summary = receipts if len(receipts) > 1 else next(iter(receipts.values()))
     print(json.dumps(summary, indent=2))

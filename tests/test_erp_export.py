@@ -235,3 +235,29 @@ def test_case_study_name_follows_its_content(tmp_path):
     assert deliver_main([*base, "--sector", "CNC machine shop"]) == 0
     assert deliver_main([*base, "--sector", "Forging unit"]) == 0
     assert len([p for p in out.iterdir() if p.name.startswith("Case_Study_DRAFT_")]) == 2
+
+
+def test_failed_rollback_keeps_the_earlier_files_for_recovery(tmp_path, monkeypatch):
+    """CodeRabbit PR #2 follow-up: if putting earlier files back also fails, they must not be deleted."""
+    import os
+
+    import engine.deliver as deliver
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.txt").write_bytes(b"old a")
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def flaky(src, dst):
+        calls["n"] += 1
+        if calls["n"] >= 3:  # set aside a, move new a, then every later move (incl. the restore) fails
+            raise OSError("disk full")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(deliver.os, "replace", flaky)
+    with pytest.raises(deliver.PublishRollbackError) as exc:
+        deliver.publish({"a.txt": b"new a", "b.txt": b"new b"}, out)
+    monkeypatch.setattr(deliver.os, "replace", real_replace)
+    assert (exc.value.recovery_dir / "a.txt").read_bytes() == b"old a"
+    assert str(exc.value.recovery_dir) in str(exc.value)
