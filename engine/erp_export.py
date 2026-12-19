@@ -128,12 +128,22 @@ def _delimiter(text: str, known_headers: set[str]) -> str:
 
 
 def _quotechar(text: str, delimiter: str) -> str:
-    """The quote character of the table rows (\" unless the rows use ')."""
-    table = "\n".join([ln for ln in text.splitlines() if ln.count(delimiter) >= 2][:50])
-    try:
-        return csv.Sniffer().sniff(table, delimiters=delimiter).quotechar or '"'
-    except csv.Error:
-        return '"'
+    """The quote character that splits the table rows most consistently.
+
+    Each candidate (\" first, then ') is tried on the table rows; the one giving
+    the most rows of the most common width wins, \" on a tie. So literal
+    apostrophes stay data, and genuinely single-quoted exports still work.
+    """
+    table = [ln for ln in text.splitlines() if ln.count(delimiter) >= 2][:50]
+    best, best_score = '"', -1
+    for quote in ('"', "'"):
+        widths: dict[int, int] = {}
+        for cells in csv.reader(table, delimiter=delimiter, quotechar=quote, skipinitialspace=True):
+            widths[len(cells)] = widths.get(len(cells), 0) + 1
+        score = max(widths.values(), default=0)
+        if score > best_score:
+            best, best_score = quote, score
+    return best
 
 
 def _canon(cell: str) -> str | None:
@@ -234,7 +244,10 @@ def rows_from_matrix(matrix: list[list[str]]) -> ExportReadResult:
         if [v.strip() for v in values[: len(raw_header)]] == raw_header:
             continue  # header repeated at a page break
         labels = {normalize_header_key(values[i]) for i in label_cols if i < len(values)}
-        if labels & _TOTAL_LABELS:
+        date_cell = values[canon_cols["last_movement_date"]] if canon_cols["last_movement_date"] < len(values) else ""
+        if labels & _TOTAL_LABELS and not date_cell.strip():
+            # A subtotal: total-like label and no movement date. A real item named
+            # "Total" that has a date is kept and audited like any other row.
             dropped_totals += 1
             continue
         rec = {h: (values[i] if i < len(values) else "") for i, h in enumerate(headers) if h}
@@ -245,7 +258,7 @@ def rows_from_matrix(matrix: list[list[str]]) -> ExportReadResult:
             rec["item_name"] = values[canon_cols["sku_code"]].strip() if canon_cols["sku_code"] < len(values) else ""
         rows.append(rec)
     if dropped_totals:
-        notes.append(f"Dropped {dropped_totals} total row(s).")
+        notes.append(f"Dropped {dropped_totals} total row(s) (total label and no movement date).")
     if name_from_code:
         notes.append("No item-name column: used the item code as the description.")
     if code_from_name:
@@ -259,7 +272,8 @@ def load_export(path: Path) -> ExportReadResult:
 
 
 def table_from_matrix(
-    matrix: list[list[str]], aliases: dict[str, tuple[str, ...]], label_fields: tuple[str, ...] = (), min_hits: int = 3
+    matrix: list[list[str]], aliases: dict[str, tuple[str, ...]], label_fields: tuple[str, ...] = (), min_hits: int = 3,
+    subtotal_empty_fields: tuple[str, ...] = (),
 ) -> ExportReadResult:
     """Generic reader for other exports (e.g. a bills-payable list).
 
@@ -290,8 +304,9 @@ def table_from_matrix(
         if [v.strip() for v in values[: len(raw_header)]] == raw_header:
             continue
         labels = {normalize_header_key(values[cols[f]]) for f in label_fields if f in cols and cols[f] < len(values)}
-        if labels & _TOTAL_LABELS:
-            dropped += 1
+        structural = [values[cols[f]] for f in subtotal_empty_fields if f in cols and cols[f] < len(values)]
+        if labels & _TOTAL_LABELS and not any(v.strip() for v in structural):
+            dropped += 1  # a subtotal row: total-like label and its structural fields empty
             continue
         rows.append({c: (values[i] if i < len(values) else "") for c, i in cols.items()})
     notes = [f"Skipped {best_idx} title row(s) above the column headings."] if best_idx else []

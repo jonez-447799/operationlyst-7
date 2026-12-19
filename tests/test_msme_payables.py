@@ -126,7 +126,7 @@ def test_deliver_cli_with_stock_and_payables(tmp_path):
     out = tmp_path / "out"
     assert deliver_main(["--input", str(stock), "--payables", str(pay_path), "--plant", "Demo", "--audit-date",
                          AS_OF.isoformat(), "--out-dir", str(out)]) == 0
-    names = sorted(p.name for p in out.iterdir())
+    names = sorted(p.name for p in out.rglob("*") if p.is_file())
     assert "Demo_2026-12-19_43Bh_MSME_Payables.xlsx" in names and "Demo_2026-12-19_43Bh_Brief.html" in names
     assert "Demo_2026-12-19_CFO_Brief.html" in names
 
@@ -186,7 +186,7 @@ def test_impossible_amounts_are_quarantined():
 def test_short_supplier_name_inside_an_invoice_number_is_redacted():
     pkg = run_payables_check([_one(supplier="3M", invoice_no="3M-001", invoice_date="01-12-2026", amount="100",
                                    outstanding="100")], AS_OF, "X")
-    assert pkg.portions[0].invoice_no == "[supplier]-001"
+    assert pkg.portions[0].invoice_no == "[***]-001"
     cells = " ".join(str(c) for ws in pkg.workbook.worksheets for r in ws.iter_rows(values_only=True) for c in r if c)
     assert "3M" not in cells and "3M" not in pkg.brief_html
 
@@ -209,8 +209,11 @@ def test_separate_runs_keep_separate_receipts(tmp_path):
     common = ["--plant", "Demo", "--audit-date", AS_OF.isoformat(), "--out-dir", str(out)]
     assert deliver_main(["--input", str(stock), *common]) == 0
     assert deliver_main(["--payables", str(pay_path), *common]) == 0
-    stock_receipt = json.loads((out / "Demo_2026-12-19_summary.json").read_text())
-    pay_receipt = json.loads((out / "Demo_2026-12-19_43Bh_summary.json").read_text())
+    (stock_path,) = out.rglob("Demo_2026-12-19_summary.json")
+    (pay_path,) = out.rglob("Demo_2026-12-19_43Bh_summary.json")
+    assert stock_path.parent != pay_path.parent  # each run in its own folder
+    stock_receipt = json.loads(stock_path.read_text())
+    pay_receipt = json.loads(pay_path.read_text())
     assert stock_receipt["inr"]["total_book_value_inr"] == "25.00"
     assert pay_receipt["msmePayables43Bh"]["releaseChecks"]["all_passed"] is True
 
@@ -233,7 +236,7 @@ def test_supplier_name_in_the_plant_label_blocks_delivery():
 def test_spacing_variants_of_a_supplier_name_are_redacted():
     pkg = run_payables_check([_one(supplier="Acme Castings", invoice_no="ACME  CASTINGS/77",
                                    invoice_date="01-12-2026", amount="100", outstanding="100")], AS_OF, "X")
-    assert pkg.portions[0].invoice_no == "[supplier]/77"
+    assert pkg.portions[0].invoice_no == "[***]/77"
 
 
 def test_raw_msme_text_is_never_rendered():
@@ -250,6 +253,22 @@ def test_short_name_inside_another_suppliers_invoice_is_redacted():
             _one(supplier="Supplier R", invoice_no="INV3M001", invoice_date="01-12-2026", amount="50",
                  outstanding="50")]
     pkg = run_payables_check(rows, AS_OF, "X")
-    assert {p.invoice_no for p in pkg.portions} == {"A-1", "INV[supplier]001"}
+    assert {p.invoice_no for p in pkg.portions} == {"A-1", "INV[***]001"}
     cells = " ".join(str(c) for ws in pkg.workbook.worksheets for r in ws.iter_rows(values_only=True) for c in r if c)
     assert "3M" not in cells and "3M" not in pkg.brief_html
+
+
+def test_short_supplier_name_does_not_trip_on_the_redaction_marker():
+    """CodeRabbit PR #2: supplier "LI" with invoice "LI-001" must deliver, not match inside the marker."""
+    pkg = run_payables_check([_one(supplier="LI", invoice_no="LI-001", invoice_date="01-12-2026", amount="100",
+                                   outstanding="100")], AS_OF, "X")
+    assert pkg.portions[0].invoice_no == "[***]-001" and pkg.gates["all_passed"] is True
+
+
+def test_a_supplier_called_total_with_a_date_is_kept():
+    matrix = [["Date", "Party's Name", "MSME Type", "Bill Amount", "Pending Amount"],
+              ["01-12-2026", "Total", "Micro", "100", "100"],
+              ["", "Grand Total", "", "", "100"]]
+    res = read_payables(matrix)
+    assert [r["supplier"] for r in res.rows] == ["Total"]
+

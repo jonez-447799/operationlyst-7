@@ -6,7 +6,8 @@
 Reads a Tally Prime / SAP / Busy / canonical stock export (.csv or .xlsx; title
 rows, Closing Balance bands and Grand Total rows are handled by engine.erp_export),
 runs the Decimal engine, and writes into --out-dir (default: deliverables/,
-which is git-ignored because it holds client data):
+which is git-ignored because it holds client data), each run in its own new folder
+<out-dir>/<plant>_<date>_run-<UTC time>/ so an earlier delivery is never overwritten:
 
   <plant>_<date>_Operationalyst_Workbook.xlsx   8-tab statutory workbook
   <plant>_<date>_CFO_Brief.html                 2-page A4 brief (print to PDF)
@@ -30,7 +31,7 @@ import re
 import shutil
 import sys
 import tempfile
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -45,62 +46,29 @@ def read_rows(path: Path) -> list[dict[str, Any]]:
     return load_export(path).rows
 
 
-class PublishRollbackError(OSError):
-    """Publishing failed and the earlier files could not all be put back.
+def publish(outputs: dict[str, bytes], out_dir: Path, run_name: str) -> Path:
+    """Write one delivery as a new folder, all files or none.
 
-    They are kept, untouched, in ``recovery_dir``.
+    The files are written into a hidden staging folder, which is then renamed to
+    ``out_dir/<run_name>`` in a single step. An earlier delivery is never opened,
+    replaced or deleted, so an error or an interruption (even Ctrl+C) at any point
+    leaves at most an unfinished hidden folder, never a mixed or missing delivery.
     """
-
-    def __init__(self, recovery_dir: Path, names: list[str]):
-        super().__init__(f"could not restore {', '.join(sorted(names))}; the earlier files are kept in {recovery_dir}")
-        self.recovery_dir = recovery_dir
-
-
-def publish(outputs: dict[str, bytes], out_dir: Path) -> None:
-    """Write every file or none: stage them in a hidden folder, then move them in.
-
-    A file that already exists (an earlier delivery) is first moved aside. If any
-    move fails, the new files are removed and the earlier files are put back, so
-    a failed re-run leaves the previous delivery exactly as it was.
-    """
-    for name in outputs:
-        if (out_dir / name).is_dir():
-            raise IsADirectoryError(f"{out_dir / name} is a folder")
     out_dir.mkdir(parents=True, exist_ok=True)
+    final = out_dir / run_name
+    n = 1
+    while final.exists():
+        n += 1
+        final = out_dir / f"{run_name}-{n}"
     staging = Path(tempfile.mkdtemp(prefix=".deliver-", dir=out_dir))
-    previous = staging / ".previous"
-    previous.mkdir()
-    set_aside: list[str] = []
-    moved: list[str] = []
-    keep_staging = False
     try:
         for name, data in outputs.items():
             (staging / name).write_bytes(data)
-        for name in outputs:
-            if (out_dir / name).exists():
-                os.replace(out_dir / name, previous / name)
-                set_aside.append(name)
-            os.replace(staging / name, out_dir / name)
-            moved.append(name)
-    except OSError as exc:
-        stranded: list[str] = []
-        for name in moved:
-            try:
-                (out_dir / name).unlink(missing_ok=True)
-            except OSError:
-                stranded.append(name)
-        for name in set_aside:
-            try:
-                os.replace(previous / name, out_dir / name)
-            except OSError:
-                stranded.append(name)
-        if stranded:
-            keep_staging = True  # the earlier files are still in `previous`: never delete them
-            raise PublishRollbackError(previous, stranded) from exc
+        os.replace(staging, final)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
         raise
-    finally:
-        if not keep_staging:
-            shutil.rmtree(staging, ignore_errors=True)
+    return final
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -181,19 +149,16 @@ def main(argv: list[str] | None = None) -> int:
 
     for name, receipt in receipts.items():
         outputs[name] = json.dumps(receipt, indent=2).encode("utf-8")
+    run_name = f"{stem}_run-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
     try:
-        publish(outputs, args.out_dir)
-    except PublishRollbackError as exc:
-        print(f"NOT DELIVERED and NOT FULLY ROLLED BACK: {exc}. Copy them back by hand before re-running.",
-              file=sys.stderr)
-        return 1
+        run_dir = publish(outputs, args.out_dir, run_name)
     except OSError as exc:
-        print(f"NOT DELIVERED: could not write the files ({exc}). The previous files were left as they were.",
+        print(f"NOT DELIVERED: could not write the files ({exc}). Earlier deliveries were not touched.",
               file=sys.stderr)
         return 1
     summary = receipts if len(receipts) > 1 else next(iter(receipts.values()))
     print(json.dumps(summary, indent=2))
-    print(f"\nDelivered to {args.out_dir}/ : review the files, then print each brief to PDF (A4).")
+    print(f"\nDelivered to {run_dir}/ : review the files, then print each brief to PDF (A4).")
     return 0
 
 

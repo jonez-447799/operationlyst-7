@@ -39,6 +39,7 @@ from engine.validation_gate import (
 )
 
 NO_AGREEMENT_DAYS = 15
+REDACTED = "[***]"  # no letters, so a short supplier name can never match inside the marker itself
 BRIEF_DUE_ROWS = 8  # keeps the brief on one A4 page; the workbook lists every bill
 MAX_AGREED_DAYS = 45
 
@@ -226,7 +227,7 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
         supplier_id = strip_vendor_identifier(name, client_salt) if name else ""
         invoice_no = strip_owasp_formula_prefix(get("invoice_no"))
         for pattern in name_patterns:
-            invoice_no = pattern.sub("[supplier]", invoice_no)
+            invoice_no = pattern.sub(REDACTED, invoice_no)
         invoice_no = invoice_no[:40]
 
         def reject(reason: str) -> None:
@@ -481,7 +482,8 @@ def run_payables_check(rows: list[dict[str, str]], as_of: date, plant_name: str 
 
 
 def read_payables(matrix: list[list[str]]) -> ExportReadResult:
-    res = table_from_matrix(matrix, PAYABLES_ALIASES, label_fields=("supplier",), min_hits=3)
+    res = table_from_matrix(matrix, PAYABLES_ALIASES, label_fields=("supplier",), min_hits=3,
+                            subtotal_empty_fields=("invoice_date", "acceptance_date"))
     if res.rows:
         keys = set(res.rows[0])
         missing = [f for f in ("supplier", "msme_type") if f not in keys]

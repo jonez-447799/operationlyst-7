@@ -103,7 +103,7 @@ def test_deliver_cli_on_tally_layout_writes_case_study(tmp_path):
     out = tmp_path / "out"
     assert deliver_main(["--input", str(src), "--plant", "Demo (synthetic)", "--audit-date", "2026-12-19",
                          "--out-dir", str(out)]) == 0
-    names = sorted(p.name for p in out.iterdir())
+    names = sorted(p.name for p in out.rglob("*") if p.is_file())
     case = [n for n in names if n.startswith("Case_Study_DRAFT_")]
     assert len(case) == 1 and "Demo" not in case[0]  # shareable file name carries no client name
     assert any(n.endswith("_CFO_Brief.html") for n in names)
@@ -134,19 +134,6 @@ def test_code_only_export_gets_a_description_and_runs():
     assert res.rows[0]["item_name"] == "B-1"
     pkg = run_full_audit(res.rows, date(2026, 12, 19), "Demo (synthetic)")
     assert pkg.metrics["total_book_value_inr"] == Decimal("25.00")
-
-
-def test_publication_failure_leaves_no_new_files(tmp_path, capsys):
-    """CodeRabbit PR #2: a write failure part-way must not leave a partial delivery."""
-    src = tmp_path / "stock.csv"
-    src.write_text("Item Code,Item Name,Closing Qty,Rate,Last Movement Date\nB-1,Bolt,10,2.50,2025-01-01\n",
-                   encoding="utf-8")
-    out = tmp_path / "out"
-    (out / "Demo_2026-12-19_CFO_Brief.html").mkdir(parents=True)  # a folder where a file must go
-    assert deliver_main(["--input", str(src), "--plant", "Demo", "--audit-date", "2026-12-19",
-                         "--out-dir", str(out)]) == 1
-    assert "NOT DELIVERED" in capsys.readouterr().err
-    assert sorted(p.name for p in out.iterdir()) == ["Demo_2026-12-19_CFO_Brief.html"]
 
 
 def test_two_spare_codes_in_one_name_still_shield_the_item():
@@ -198,33 +185,6 @@ def test_ragged_semicolon_file_with_indian_amounts_finds_its_header(tmp_path):
     assert load_export(path).header_row_number == 3
 
 
-def test_failed_rerun_restores_the_previous_delivery(tmp_path, monkeypatch):
-    """CodeRabbit PR #2 round 3: a failure after the first move must put earlier files back."""
-    import os
-
-    import engine.deliver as deliver
-
-    out = tmp_path / "out"
-    out.mkdir()
-    (out / "a.txt").write_bytes(b"old a")
-    (out / "b.txt").write_bytes(b"old b")
-    real_replace = os.replace
-    calls = {"n": 0}
-
-    def flaky(src, dst):
-        calls["n"] += 1
-        if calls["n"] == 4:  # set aside a, move new a, set aside b, then fail moving new b
-            raise OSError("disk full")
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(deliver.os, "replace", flaky)
-    with pytest.raises(OSError):
-        deliver.publish({"a.txt": b"new a", "b.txt": b"new b", "c.txt": b"new c"}, out)
-    monkeypatch.setattr(deliver.os, "replace", real_replace)
-    assert sorted(p.name for p in out.iterdir()) == ["a.txt", "b.txt"]
-    assert (out / "a.txt").read_bytes() == b"old a" and (out / "b.txt").read_bytes() == b"old b"
-
-
 def test_case_study_name_follows_its_content(tmp_path):
     """CodeRabbit PR #2 round 3: different sector wording must not overwrite a reviewed draft."""
     src = tmp_path / "stock.csv"
@@ -234,30 +194,75 @@ def test_case_study_name_follows_its_content(tmp_path):
     base = ["--input", str(src), "--plant", "Demo", "--audit-date", "2026-12-19", "--out-dir", str(out)]
     assert deliver_main([*base, "--sector", "CNC machine shop"]) == 0
     assert deliver_main([*base, "--sector", "Forging unit"]) == 0
-    assert len([p for p in out.iterdir() if p.name.startswith("Case_Study_DRAFT_")]) == 2
+    assert len([p for p in out.rglob("Case_Study_DRAFT_*")]) == 2
 
 
-def test_failed_rollback_keeps_the_earlier_files_for_recovery(tmp_path, monkeypatch):
-    """CodeRabbit PR #2 follow-up: if putting earlier files back also fails, they must not be deleted."""
-    import os
+def _stock_csv(tmp_path):
+    src = tmp_path / "stock.csv"
+    src.write_text("Item Code,Item Name,Closing Qty,Rate,Last Movement Date\nB-1,Bolt,10,2.50,2025-01-01\n",
+                   encoding="utf-8")
+    return src
 
+
+def test_rerun_never_touches_an_earlier_delivery(tmp_path):
+    """CodeRabbit PR #2: each run is its own folder, so a re-run cannot mix, replace or delete earlier files."""
     import engine.deliver as deliver
 
     out = tmp_path / "out"
-    out.mkdir()
-    (out / "a.txt").write_bytes(b"old a")
-    real_replace = os.replace
-    calls = {"n": 0}
+    first = deliver.publish({"a.txt": b"old a"}, out, "run")
+    second = deliver.publish({"a.txt": b"new a", "b.txt": b"new b"}, out, "run")
+    assert first != second and second.name == "run-2"
+    assert (first / "a.txt").read_bytes() == b"old a"
+    assert sorted(p.name for p in second.iterdir()) == ["a.txt", "b.txt"]
 
-    def flaky(src, dst):
-        calls["n"] += 1
-        if calls["n"] >= 3:  # set aside a, move new a, then every later move (incl. the restore) fails
-            raise OSError("disk full")
-        return real_replace(src, dst)
 
-    monkeypatch.setattr(deliver.os, "replace", flaky)
-    with pytest.raises(deliver.PublishRollbackError) as exc:
-        deliver.publish({"a.txt": b"new a", "b.txt": b"new b"}, out)
-    monkeypatch.setattr(deliver.os, "replace", real_replace)
-    assert (exc.value.recovery_dir / "a.txt").read_bytes() == b"old a"
-    assert str(exc.value.recovery_dir) in str(exc.value)
+@pytest.mark.parametrize("error", [OSError("disk full"), KeyboardInterrupt()])
+def test_failed_or_interrupted_publish_leaves_no_new_folder(tmp_path, monkeypatch, error):
+    """CodeRabbit PR #2: an error or Ctrl+C mid-publish leaves earlier deliveries as they were and no partial run."""
+    import engine.deliver as deliver
+
+    out = tmp_path / "out"
+    earlier = deliver.publish({"a.txt": b"old a"}, out, "earlier")
+
+    def boom(src, dst):
+        raise error
+
+    monkeypatch.setattr(deliver.os, "replace", boom)
+    with pytest.raises(type(error)):
+        deliver.publish({"a.txt": b"new a"}, out, "later")
+    assert sorted(p.name for p in out.iterdir()) == ["earlier"]
+    assert (earlier / "a.txt").read_bytes() == b"old a"
+
+
+def test_cli_reports_a_write_failure(tmp_path, monkeypatch, capsys):
+    import engine.deliver as deliver
+
+    def boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(deliver.os, "replace", boom)
+    assert deliver_main(["--input", str(_stock_csv(tmp_path)), "--plant", "Demo", "--out-dir",
+                         str(tmp_path / "out")]) == 1
+    assert "NOT DELIVERED" in capsys.readouterr().err
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_literal_apostrophes_do_not_change_the_quote_character(tmp_path):
+    """CodeRabbit PR #2: 'Bolt' as data must not make ' the quote character for "Nut, hex"."""
+    path = tmp_path / "mixed.csv"
+    path.write_text("Item Code,Item Name,Closing Qty,Rate,Last Movement Date\n"
+                    "B-1,'Bolt',10,2.50,2025-01-01\nB-2,\"Nut, hex\",5,1.00,2025-01-01\n", encoding="utf-8")
+    rows = load_export(path).rows
+    assert [r["Item Name"] for r in rows] == ["'Bolt'", "Nut, hex"]
+    assert rows[1]["Last Movement Date"] == "2025-01-01"
+
+
+def test_an_item_named_total_with_a_date_is_kept():
+    """CodeRabbit PR #2: only a subtotal-shaped row (total label, no movement date) is dropped."""
+    matrix = [["Item Code", "Item Name", "Closing Qty", "Rate", "Last Movement Date"],
+              ["TOTAL", "Total", "4", "10.00", "2024-01-01"],
+              ["B-1", "Bolt", "10", "2.50", "2025-01-01"],
+              ["", "Grand Total", "", "", ""]]
+    res = rows_from_matrix(matrix)
+    assert [r["Item Code"] for r in res.rows] == ["TOTAL", "B-1"]
+
