@@ -92,6 +92,8 @@ def test_case_study_draft_is_anonymised_and_marked_draft():
     assert plant not in page
     assert "Bearing" not in page and "SP-2210" not in page
     assert "₹2.28 lakh" in page  # idle stock, from the engine's own Decimal figure
+    # CodeRabbit PR #2: the shareable draft carries no run fingerprint that could tie it to the named brief.
+    assert pkg.report.raw_input_sha256[:8] not in page
 
 
 def test_deliver_cli_on_tally_layout_writes_case_study(tmp_path):
@@ -265,4 +267,6 @@ def test_an_item_named_total_with_a_date_is_kept():
               ["", "Grand Total", "", "", ""]]
     res = rows_from_matrix(matrix)
     assert [r["Item Code"] for r in res.rows] == ["TOTAL", "B-1"]
+    # CodeRabbit PR #2: the operator is told which row was dropped, so a real item can be repaired.
+    assert any("row(s) 4 of the file" in n for n in res.notes)
 

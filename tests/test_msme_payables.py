@@ -300,6 +300,29 @@ def test_a_short_name_standing_in_the_plant_label_still_blocks():
                                  outstanding="100")], AS_OF, "Unit A B")
 
 
+def test_every_bill_carries_its_row_so_equal_invoice_numbers_stay_distinct():
+    """CodeRabbit PR #2: redaction can make two invoice numbers identical; the row tells them apart."""
+    rows = [_one(supplier="ACME", invoice_no="ACME-1", invoice_date="01-12-2026", amount="100", outstanding="100"),
+            _one(supplier="ACME", invoice_no="acme-1", invoice_date="01-12-2026", amount="100", outstanding="100")]
+    pkg = run_payables_check(rows, AS_OF, "X")
+    assert [p.invoice_no for p in pkg.portions] == ["[***]-1", "[***]-1"]
+    assert [p.row for p in pkg.portions] == [1, 2]
+    for tab in ("02_Pay_Before_Year_End", "03_All_Bills"):
+        ws = pkg.workbook[tab]
+        header = next(r for r in ws.iter_rows(values_only=True) if r and r[0] == "Row")
+        assert header[0] == "Row"
+        body = [r for r in ws.iter_rows(values_only=True) if r and isinstance(r[0], int)]
+        assert [r[0] for r in body] == [1, 2]
+
+
+def test_payables_reader_names_the_dropped_total_rows():
+    matrix = [["Date", "Party's Name", "MSME Type", "Bill Amount", "Pending Amount"],
+              ["01-12-2026", "ACME", "Micro", "100", "100"],
+              ["", "Grand Total", "", "", "100"]]
+    res = read_payables(matrix)
+    assert any("row(s) 3 of the file" in n for n in res.notes)
+
+
 def test_a_supplier_called_total_with_a_date_is_kept():
     matrix = [["Date", "Party's Name", "MSME Type", "Bill Amount", "Pending Amount"],
               ["01-12-2026", "Total", "Micro", "100", "100"],

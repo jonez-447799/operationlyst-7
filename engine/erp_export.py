@@ -58,6 +58,12 @@ class ExportReadResult:
     notes: list[str] = field(default_factory=list)
 
 
+
+def _line_list(lines: list[int], limit: int = 10) -> str:
+    """Row numbers for a note: the first `limit`, then how many more."""
+    shown = ", ".join(str(n) for n in lines[:limit])
+    return shown + (f" and {len(lines) - limit} more" if len(lines) > limit else "")
+
 def _cell_text(value: Any) -> str:
     if value is None:
         return ""
@@ -236,9 +242,9 @@ def rows_from_matrix(matrix: list[list[str]]) -> ExportReadResult:
     label_cols = [canon_cols[c] for c in ("sku_code", "item_name") if c in canon_cols]
 
     rows: list[dict[str, str]] = []
-    dropped_totals = 0
+    dropped_lines: list[int] = []
     raw_header = [h.strip() for h in scan[best_idx]]
-    for values in matrix[best_idx + 1:]:
+    for line_no, values in enumerate(matrix[best_idx + 1:], start=best_idx + 2):
         if not any(v.strip() for v in values):
             continue
         if [v.strip() for v in values[: len(raw_header)]] == raw_header:
@@ -248,7 +254,7 @@ def rows_from_matrix(matrix: list[list[str]]) -> ExportReadResult:
         if labels & _TOTAL_LABELS and not date_cell.strip():
             # A subtotal: total-like label and no movement date. A real item named
             # "Total" that has a date is kept and audited like any other row.
-            dropped_totals += 1
+            dropped_lines.append(line_no)
             continue
         rec = {h: (values[i] if i < len(values) else "") for i, h in enumerate(headers) if h}
         if code_from_name:
@@ -257,8 +263,9 @@ def rows_from_matrix(matrix: list[list[str]]) -> ExportReadResult:
         if name_from_code:
             rec["item_name"] = values[canon_cols["sku_code"]].strip() if canon_cols["sku_code"] < len(values) else ""
         rows.append(rec)
-    if dropped_totals:
-        notes.append(f"Dropped {dropped_totals} total row(s) (total label and no movement date).")
+    if dropped_lines:
+        notes.append(f"Dropped {len(dropped_lines)} total row(s) (total label and no movement date) at "
+                     f"row(s) {_line_list(dropped_lines)} of the file. If one is a real item, add its date and re-run.")
     if name_from_code:
         notes.append("No item-name column: used the item code as the description.")
     if code_from_name:
@@ -297,8 +304,8 @@ def table_from_matrix(
             cols[c] = i
     raw_header = [h.strip() for h in scan[best_idx]]
     rows: list[dict[str, str]] = []
-    dropped = 0
-    for values in matrix[best_idx + 1:]:
+    dropped_lines: list[int] = []
+    for line_no, values in enumerate(matrix[best_idx + 1:], start=best_idx + 2):
         if not any(v.strip() for v in values):
             continue
         if [v.strip() for v in values[: len(raw_header)]] == raw_header:
@@ -306,10 +313,11 @@ def table_from_matrix(
         labels = {normalize_header_key(values[cols[f]]) for f in label_fields if f in cols and cols[f] < len(values)}
         structural = [values[cols[f]] for f in subtotal_empty_fields if f in cols and cols[f] < len(values)]
         if labels & _TOTAL_LABELS and not any(v.strip() for v in structural):
-            dropped += 1  # a subtotal row: total-like label and its structural fields empty
+            dropped_lines.append(line_no)  # a subtotal row: total-like label, structural fields empty
             continue
         rows.append({c: (values[i] if i < len(values) else "") for c, i in cols.items()})
     notes = [f"Skipped {best_idx} title row(s) above the column headings."] if best_idx else []
-    if dropped:
-        notes.append(f"Dropped {dropped} total row(s).")
+    if dropped_lines:
+        notes.append(f"Dropped {len(dropped_lines)} total row(s) at row(s) {_line_list(dropped_lines)} of the file. "
+                     "If one is a real entry, fill in its date and re-run.")
     return ExportReadResult(rows=rows, header_row_number=best_idx + 1, notes=notes)

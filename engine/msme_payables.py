@@ -168,6 +168,7 @@ class BillPortion:
     payment_date: date | None
     status: str
     note: str = ""
+    row: int = 0  # the bill's position in the list read, as in 04_Quarantine
 
 
 @dataclass
@@ -312,7 +313,7 @@ def classify(rows: list[dict[str, str]], as_of: date, year_end: date | None = No
         due = base + timedelta(days=limit) if scope is None else None
         source_total += amount
         common = dict(supplier_id=supplier_id, invoice_no=invoice_no, msme_type=_msme_label(msme_raw),
-                      base_date=base, due_date=due)
+                      base_date=base, due_date=due, row=n)
 
         if paid_amount > 0:
             if scope is not None:
@@ -382,16 +383,20 @@ def _build_workbook(pkg: PayablesPackage) -> Workbook:
     todo = sorted((p for p in pkg.portions if not p.paid and p.status in (OVERDUE_NOW, DUE_BEFORE_YEAR_END, DUE_AFTER_YEAR_END)),
                   key=lambda p: (p.due_date or date.max, p.supplier_id))
     _sheet(wb, "02_Pay_Before_Year_End", "Unpaid micro and small supplier bills, by due date",
-           "Supplier names are replaced by VND_ codes; find each bill in your books by its invoice number.",
-           ["Due date", "Supplier ID", "Invoice", "MSME type", "Accepted / invoiced", "Unpaid (₹)", "Status", "Note"],
-           [[p.due_date, p.supplier_id, p.invoice_no, p.msme_type, p.base_date, p.amount, p.status, p.note] for p in todo],
-           money_cols=(6,), widths=(14, 22, 16, 14, 18, 16, 30, 40))
-    _sheet(wb, "03_All_Bills", "Every bill, split into paid and unpaid portions", "",
-           ["Supplier ID", "Invoice", "MSME type", "Accepted / invoiced", "Due date", "Portion", "Amount (₹)",
+           "Supplier names are replaced by VND_ codes. Row is the bill's position in the list you sent (as in "
+           "04_Quarantine), so two bills with the same invoice number can still be told apart.",
+           ["Row", "Due date", "Supplier ID", "Invoice", "MSME type", "Accepted / invoiced", "Unpaid (₹)", "Status",
+            "Note"],
+           [[p.row, p.due_date, p.supplier_id, p.invoice_no, p.msme_type, p.base_date, p.amount, p.status, p.note]
+            for p in todo],
+           money_cols=(7,), widths=(8, 14, 22, 16, 14, 18, 16, 30, 40))
+    _sheet(wb, "03_All_Bills", "Every bill, split into paid and unpaid portions",
+           "Row is the bill's position in the list you sent, as in 02_Pay_Before_Year_End and 04_Quarantine.",
+           ["Row", "Supplier ID", "Invoice", "MSME type", "Accepted / invoiced", "Due date", "Portion", "Amount (₹)",
             "Paid on", "Status", "Note"],
-           [[p.supplier_id, p.invoice_no, p.msme_type, p.base_date, p.due_date, "Paid" if p.paid else "Unpaid",
+           [[p.row, p.supplier_id, p.invoice_no, p.msme_type, p.base_date, p.due_date, "Paid" if p.paid else "Unpaid",
              p.amount, p.payment_date, p.status, p.note] for p in pkg.portions],
-           money_cols=(7,), widths=(22, 16, 14, 18, 14, 10, 16, 14, 30, 40))
+           money_cols=(8,), widths=(8, 22, 16, 14, 18, 14, 10, 16, 14, 30, 40))
     _sheet(wb, "04_Quarantine", "Rows not classified", "Fix these in the export and re-run.",
            ["Row", "Supplier ID", "Invoice", "Reason"],
            [[q["row"], q["supplier_id"], q["invoice_no"], q["reason"]] for q in pkg.quarantine], widths=(8, 22, 16, 60))

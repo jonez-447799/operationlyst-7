@@ -429,7 +429,7 @@ def build_case_study_html(pkg: AuditPackage, sector: str = "[sector, e.g. CNC ma
 <li>Critical breakdown spares worth {inr_short(m["shielded_spares_inr"])} were kept off every disposal list.</li></ul>
 <h2>What the client did next</h2><p>[Only actions the client confirms: e.g. reorder freeze, liquidation, NRV review with the auditor.]</p>
 <div class="quote">[Client quote: paste the signed words exactly. Never write this for them.]</div>
-<div class="foot">Figures from one Operationalyst engine run ({ENGINE_VERSION}), input SHA-256 {pkg.report.raw_input_sha256[:16]}…, rounded for display. No plant, item or supplier names are shown.</div>
+<div class="foot">Figures from one Operationalyst engine run ({ENGINE_VERSION}), rounded for display. No plant, item or supplier names are shown, and no run fingerprint: the input SHA-256 stays in the internal receipt.</div>
 </body></html>"""
 
 

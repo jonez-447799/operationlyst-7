@@ -51,8 +51,9 @@ def publish(outputs: dict[str, bytes], out_dir: Path, run_name: str) -> Path:
 
     The files are written into a hidden staging folder, which is then renamed to
     ``out_dir/<run_name>`` in a single step. An earlier delivery is never opened,
-    replaced or deleted, so an error or an interruption (even Ctrl+C) at any point
-    leaves at most an unfinished hidden folder, never a mixed or missing delivery.
+    replaced or deleted. An error or an interruption (even Ctrl+C) before the rename
+    leaves at most an unfinished hidden folder; once the rename has happened the new
+    delivery is complete. Either way there is never a mixed or missing delivery.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     final = out_dir / run_name
