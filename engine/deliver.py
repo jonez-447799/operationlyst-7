@@ -136,6 +136,9 @@ def main(argv: list[str] | None = None) -> int:
             }
         if args.payables:
             res = read_payables(read_matrix(args.payables, PAYABLES_HEADERS))
+            if not res.rows:
+                print("No bills found in the payables file.", file=sys.stderr)
+                return 2
             ppkg = run_payables_check(res.rows, audit_date, args.plant, args.client_salt, year_end, res.notes)
             pay_files = {
                 f"{stem}_43Bh_MSME_Payables.xlsx": ppkg.workbook_bytes(),

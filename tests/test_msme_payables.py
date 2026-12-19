@@ -142,6 +142,16 @@ def test_deliver_writes_nothing_when_one_part_fails(tmp_path):
     assert not out.exists()
 
 
+def test_a_payables_file_with_no_bills_is_not_delivered(tmp_path, capsys):
+    """CodeRabbit PR #2: headings and no bills must not produce an empty 43B(h) report."""
+    empty = tmp_path / "bills.csv"
+    empty.write_text("Date,Party's Name,MSME Type,Bill Amount,Pending Amount\n", encoding="utf-8")
+    out = tmp_path / "out"
+    assert deliver_main(["--payables", str(empty), "--plant", "Demo", "--out-dir", str(out)]) == 2
+    assert "No bills found" in capsys.readouterr().err
+    assert not out.exists()
+
+
 def _one(**fields):
     base = {"supplier": "Supplier K", "msme_type": "Micro", "invoice_no": "K-1", "written_agreement": "N"}
     return {**base, **fields}
