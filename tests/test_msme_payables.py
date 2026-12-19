@@ -25,18 +25,18 @@ AS_OF = date(2026, 12, 19)
 HEADER = ["Date", "Ref. No.", "Party's Name", "MSME Type", "Written Agreement", "Credit Days", "Bill Amount",
           "Pending Amount", "Payment Date"]
 BILLS = [
-    ["10-11-2026", "INV-101", "Sri Lakshmi Castings", "Micro", "N", "", "1,20,000.00", "1,20,000.00", ""],
-    ["10-12-2026", "INV-102", "Hosur Precision Tools", "Small", "Y", "30", "2,50,000", "2,50,000", ""],
-    ["20-03-2027", "INV-103", "Ambattur Fasteners", "Small", "Y", "60", "80,000", "80,000", ""],
-    ["01-10-2026", "INV-104", "Chennai Steel Traders", "Micro, Trader", "N", "", "3,00,000", "3,00,000", ""],
-    ["01-09-2026", "INV-105", "Big Forge Ltd", "Medium", "N", "", "5,00,000", "0", "30-10-2026"],
-    ["01-06-2026", "INV-106", "Sri Lakshmi Castings", "Micro", "N", "", "40,000", "0", "10-06-2026"],
-    ["01-07-2026", "INV-107", "Kanchi Polymers", "Small", "N", "", "60,000", "0", "01-09-2026"],
-    ["15-02-2026", "INV-108", "Kanchi Polymers", "Small", "N", "", "70,000", "0", "20-04-2026"],
-    ["01-12-2025", "INV-109", "Oragadam Gears", "Micro", "N", "", "25,000", "25,000", ""],
-    ["20-11-2026", "INV-110", "Unknown Supplier Co", "", "N", "", "15,000", "15,000", ""],
+    ["10-11-2026", "INV-101", "Supplier A Castings", "Micro", "N", "", "1,20,000.00", "1,20,000.00", ""],
+    ["10-12-2026", "INV-102", "Supplier B Tools", "Small", "Y", "30", "2,50,000", "2,50,000", ""],
+    ["20-03-2027", "INV-103", "Supplier C Fasteners", "Small", "Y", "60", "80,000", "80,000", ""],
+    ["01-10-2026", "INV-104", "Supplier D Traders", "Micro, Trader", "N", "", "3,00,000", "3,00,000", ""],
+    ["01-09-2026", "INV-105", "Supplier E Forge", "Medium", "N", "", "5,00,000", "0", "30-10-2026"],
+    ["01-06-2026", "INV-106", "Supplier A Castings", "Micro", "N", "", "40,000", "0", "10-06-2026"],
+    ["01-07-2026", "INV-107", "Supplier F Polymers", "Small", "N", "", "60,000", "0", "01-09-2026"],
+    ["15-02-2026", "INV-108", "Supplier F Polymers", "Small", "N", "", "70,000", "0", "20-04-2026"],
+    ["01-12-2025", "INV-109", "Supplier G Gears", "Micro", "N", "", "25,000", "25,000", ""],
+    ["20-11-2026", "INV-110", "Supplier H Unknown", "", "N", "", "15,000", "15,000", ""],
     ["25-11-2026", "INV-111", "", "Micro", "N", "", "9,000", "9,000", ""],
-    ["20-11-2026", "INV-112", "Velachery Springs", "Small", "Y", "", "5,000", "5,000", ""],
+    ["20-11-2026", "INV-112", "Supplier J Springs", "Small", "Y", "", "5,000", "5,000", ""],
 ]
 MATRIX = [["Demo Components (synthetic)"], ["Bills Payable"], [], HEADER, *BILLS, ["", "", "Grand Total", "", "", "", "", "", ""]]
 
@@ -82,7 +82,7 @@ def test_bad_rows_are_quarantined_with_reasons():
 def test_no_supplier_name_reaches_the_outputs():
     pkg = _pkg()
     cells = " ".join(str(c) for ws in pkg.workbook.worksheets for r in ws.iter_rows(values_only=True) for c in r if c)
-    for name in ("Sri Lakshmi Castings", "Hosur Precision Tools", "Kanchi Polymers", "Big Forge"):
+    for name in ("Supplier A Castings", "Supplier B Tools", "Supplier F Polymers", "Supplier E Forge"):
         assert name not in cells and name not in pkg.brief_html
     assert "VND_" in cells
 
